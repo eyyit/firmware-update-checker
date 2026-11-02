@@ -251,6 +251,49 @@ hvac_filter_build_info{version="0.4.3-dev",board="xiao-esp32c6"} 1
     with self.assertRaises(devices.DeviceError):
       agent.upload('office', {'deployable': False, 'artifact': 'fake.bin'})
 
+  def test_cached_rollback_image_needs_no_registry_request(self):
+    agent = self.office_agent()
+    agent._run = Mock(return_value='sha256:' + 'b' * 64)
+    agent.preflight_rollback(
+      'office',
+      {
+        'image': 'ghcr.io/esphome/esphome@sha256:' + 'a' * 64,
+      },
+    )
+    self.assertEqual(agent._run.call_count, 1)
+    self.assertEqual(
+      agent._run.call_args.args[0][:3], ['docker', 'image', 'inspect']
+    )
+
+  def test_pruned_rollback_uploader_is_pulled_and_verified_before_update(self):
+    agent = self.office_agent()
+    image = 'ghcr.io/esphome/esphome@sha256:' + 'a' * 64
+    agent._run = Mock(
+      side_effect=[
+        devices.DeviceError('Image removed by maintenance'),
+        'pulled',
+        'sha256:' + 'b' * 64,
+      ]
+    )
+    agent.preflight_rollback('office', {'image': image})
+    calls = [c.args[0] for c in agent._run.call_args_list]
+    self.assertEqual(calls[1], ['docker', 'pull', image])
+    self.assertEqual(calls[0], calls[2])
+
+  def test_unavailable_rollback_uploader_fails_closed(self):
+    agent = self.office_agent()
+    agent._run = Mock(side_effect=devices.DeviceError('Unavailable'))
+    with self.assertRaisesRegex(devices.DeviceError, 'before changing'):
+      agent.preflight_rollback(
+        'office',
+        {
+          'image': 'ghcr.io/esphome/esphome@sha256:' + 'a' * 64,
+        },
+      )
+    self.assertTrue(
+      all(c.args[0][1] != 'run' for c in agent._run.call_args_list)
+    )
+
   def test_upload_rejects_other_room_manifest_before_any_device_command(self):
     agent = devices.Devices(
       {

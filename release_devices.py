@@ -386,6 +386,36 @@ class Devices:
       return self._prepare_climate(name, setting, candidate, Path(release_dir))
     return self._prepare_dfm(setting, candidate, Path(release_dir))
 
+  def preflight_rollback(self, name: str, manifest: dict[str, Any]) -> None:
+    """Cache recovery tooling after Monday pruning, before any device write."""
+    if name == 'dfm':
+      return
+    setting = self._setting(name)
+    image = manifest.get('image') or setting.get('baseline_image', '')
+    if not re.fullmatch(r'[\w./-]+@sha256:[a-f0-9]{64}', image):
+      raise DeviceError('Rollback uploader requires an immutable image')
+    inspect = ['docker', 'image', 'inspect', image, '--format', '{{.Id}}']
+
+    def available() -> bool:
+      return bool(
+        re.fullmatch(r'sha256:[a-f0-9]{64}', self._run(inspect, timeout=30))
+      )
+
+    try:
+      if available():
+        return
+    except DeviceError:
+      pass
+    try:
+      self._run(['docker', 'pull', image], timeout=600)
+      if not available():
+        raise DeviceError('Rollback uploader cache verification failed')
+    except DeviceError:
+      raise DeviceError(
+        'Rollback uploader unavailable; expected a locally cached image. '
+        'Deployment stopped before changing the device'
+      ) from None
+
   @staticmethod
   def _configuration_path(source: str | Path, configuration: str) -> Path:
     """Resolve an approved relative YAML path inside the source tree."""

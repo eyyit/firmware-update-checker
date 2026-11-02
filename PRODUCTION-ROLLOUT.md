@@ -46,6 +46,9 @@ recorded; a recorded ID cannot be replayed. Do not add this command to cron.
   verification with the existing public key. No bootloader/partition flashing.
 - Known-good production artifact available with a matching hash; current
   hardware MAC, sensor identity, valid fresh data and Prometheus collection.
+- Before any device write, cache the previous release's immutable ESPHome
+  uploader image. Monday Docker cleanup can prune it; pull and verify it first
+  if missing, and stop deployment if recovery tooling cannot be obtained.
 
 Office's first baseline is the archived production image corroborated by its
 upload receipts and current pinned-MAC endpoint. That old image exposes no

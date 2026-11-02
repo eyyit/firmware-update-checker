@@ -335,6 +335,7 @@ class Runner:
     }
     self.save()
     try:
+      self.devices.preflight_rollback(name, previous)
       manifest = self.devices.prepare(name, candidate, release)
       verify_manifest(manifest)
       atomic_json(release / 'manifest.json', manifest)

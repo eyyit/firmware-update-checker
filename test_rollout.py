@@ -29,6 +29,7 @@ class FakeDevices:
     self.fail_new = False
     self.fail_rollback = False
     self.fail_prepare = False
+    self.fail_preflight = False
     self.decreasing = False
     self.uptime = 100
 
@@ -44,6 +45,10 @@ class FakeDevices:
       'build_id': 'new',
       'dependency_version': '2026.10.1',
     }
+
+  def preflight_rollback(self, name, manifest):
+    if self.fail_preflight:
+      raise OSError('Recovery tooling unavailable')
 
   def upload(self, name, manifest):
     self.uploads.append(manifest['build_id'])
@@ -226,6 +231,13 @@ class RolloutTests(unittest.TestCase):
       self.runner.run()
     self.assertEqual(self.devices.uploads, [])
     self.assertNotIn('Private preparation', str(mail.call_args))
+
+  def test_missing_recovery_tooling_stops_before_upload(self):
+    self.devices.fail_preflight = True
+    with patch('rollout.send_email'):
+      result = self.runner.run()
+    self.assertEqual(result['state'], 'STOPPED_AFTER_FAILURE')
+    self.assertEqual(self.devices.uploads, [])
 
   def test_notification_failure_leaves_outbox_for_watchdog_retry(self):
     with patch('rollout.send_email', side_effect=OSError('mail down')):
