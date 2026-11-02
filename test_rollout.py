@@ -343,6 +343,237 @@ class RolloutTests(unittest.TestCase):
         with self.assertRaises(GateError):
           select_candidate(self.config, 'office', self.baseline, self.clock())
 
+  def test_failed_build_uses_successful_requested_profile(self):
+    build = json.loads((self.root / 'latest-build.json').read_text())
+    build.update(state='FAILED', error='One or more firmware profiles failed')
+    self.write(self.root / 'latest-build.json', build)
+    report_path = self.candidate_path.parent.parent / 'report.json'
+    tested = json.loads(report_path.read_text())
+    tested.update(state='FAILED', error='One or more firmware profiles failed')
+    self.write(report_path, tested)
+    selected, fingerprint = select_candidate(
+      self.config, 'office', self.baseline, self.clock()
+    )
+    self.assertEqual(selected, self.candidate)
+    self.assertNotEqual(fingerprint, 'UNCHANGED')
+    build['profiles']['office'] = {'state': 'FAILED'}
+    self.write(self.root / 'latest-build.json', build)
+    with self.assertRaisesRegex(GateError, 'profile failed'):
+      select_candidate(self.config, 'office', self.baseline, self.clock())
+    build['profiles']['office'] = self.candidate
+    build['error'] = 'Docker host unavailable'
+    self.write(self.root / 'latest-build.json', build)
+    with self.assertRaisesRegex(GateError, 'check/build'):
+      select_candidate(self.config, 'office', self.baseline, self.clock())
+
+  def configure_groups(self, followers=True, dfm=True):
+    self.config['rollout']['validation_seconds'] = 900
+    names = ['office']
+    if followers:
+      names.extend(['bedroom', 'livingroom', 'outside', 'kid'])
+    if dfm:
+      names.append('dfm')
+    for name in names:
+      self.config['rollout']['devices'][name] = dict(
+        self.config['rollout']['devices']['office']
+      )
+      if name not in self.runner.state['devices']:
+        binary = self.root / f'{name}-old.bin'
+        binary.write_bytes(b'old')
+        self.runner.state['devices'][name] = {
+          'baseline': dict(
+            self.baseline,
+            artifact=str(binary),
+            build_id=f'{name}-old',
+          )
+        }
+    groups = {
+      'environment': {
+        'canary': 'office',
+        'followers': ['bedroom', 'livingroom', 'outside', 'kid']
+        if followers
+        else [],
+        'follower_validation_seconds': 20,
+      }
+    }
+    if dfm:
+      groups['dfm'] = {'canary': 'dfm', 'followers': []}
+    self.config['rollout']['groups'] = groups
+    self.runner.save()
+
+  def candidate_for(self, name, **changes):
+    return dict(self.candidate, **changes)
+
+  def select_for(self, name, fingerprint='new', **changes):
+    return self.candidate_for(name, **changes), fingerprint
+
+  def promotion_deploy(self, calls, failures=()):
+    def deploy(name, candidate, fingerprint, validation_seconds=None):
+      calls.append((name, validation_seconds))
+      if name in failures:
+        return False
+      device = self.runner.state['devices'][name]
+      device['baseline'].update(
+        build_id=f'{name}-new',
+        commit=candidate['commit'],
+        image=candidate['image'],
+        dependency_version=candidate['candidate_version'],
+      )
+      device['last_result'] = {'outcome': 'UPDATED'}
+      if name == 'office':
+        self.devices.running = device['baseline']['build_id']
+      return True
+
+    return deploy
+
+  def patch_group_selection(self, mapping):
+    def selected(config, name, baseline, now):
+      return mapping.get(name, self.select_for(name))
+
+    return patch('rollout.select_candidate', side_effect=selected)
+
+  def test_groups_use_full_canary_and_short_follower_windows(self):
+    self.configure_groups()
+    calls = []
+    with (
+      self.patch_group_selection({}),
+      patch.object(
+        self.runner,
+        'deploy',
+        side_effect=self.promotion_deploy(calls),
+      ),
+    ):
+      result = self.runner.run()
+    self.assertEqual(result['state'], 'COMPLETE')
+    self.assertEqual(
+      calls,
+      [
+        ('office', 900),
+        ('bedroom', 20),
+        ('livingroom', 20),
+        ('outside', 20),
+        ('kid', 20),
+        ('dfm', 900),
+      ],
+    )
+
+  def test_failed_canary_blocks_environment_followers_but_runs_dfm(self):
+    self.configure_groups()
+    calls = []
+    with (
+      self.patch_group_selection({}),
+      patch.object(
+        self.runner,
+        'deploy',
+        side_effect=self.promotion_deploy(calls, failures={'office'}),
+      ),
+      patch('rollout.send_email'),
+    ):
+      result = self.runner.run()
+    self.assertEqual(result['state'], 'GROUP_FAILURES')
+    self.assertEqual([name for name, _ in calls], ['office', 'dfm'])
+    self.assertEqual(
+      result['groups']['environment']['state'], 'STOPPED_AFTER_FAILURE'
+    )
+
+  def test_failed_follower_stops_environment_and_dfm_runs(self):
+    self.configure_groups()
+    calls = []
+    with (
+      self.patch_group_selection({}),
+      patch.object(
+        self.runner,
+        'deploy',
+        side_effect=self.promotion_deploy(calls, failures={'bedroom'}),
+      ),
+      patch('rollout.send_email'),
+    ):
+      result = self.runner.run()
+    self.assertEqual(result['state'], 'GROUP_FAILURES')
+    self.assertEqual([name for name, _ in calls], ['office', 'bedroom', 'dfm'])
+
+  def test_follower_candidate_must_match_accepted_canary(self):
+    self.configure_groups(followers=True, dfm=False)
+    calls = []
+    mapping = {
+      'bedroom': self.select_for(
+        'bedroom', image='repo/image@sha256:' + 'b' * 64
+      )
+    }
+    with (
+      self.patch_group_selection(mapping),
+      patch.object(
+        self.runner, 'deploy', side_effect=self.promotion_deploy(calls)
+      ),
+      patch('rollout.send_email'),
+    ):
+      result = self.runner.run()
+    self.assertEqual(result['state'], 'GROUP_FAILURES')
+    self.assertEqual([name for name, _ in calls], ['office'])
+    self.assertEqual(result['groups']['environment']['state'], 'BLOCKED')
+
+  def test_unchanged_followers_skip_metadata_only_candidate_change(self):
+    self.configure_groups(followers=True, dfm=False)
+    self.candidate['commit'] = 'new-metadata-commit'
+    calls = []
+    unchanged = {
+      name: self.select_for(name, 'UNCHANGED')
+      for name in ['office', 'bedroom', 'livingroom', 'outside', 'kid']
+    }
+    with (
+      self.patch_group_selection(unchanged),
+      patch.object(
+        self.runner, 'deploy', side_effect=self.promotion_deploy(calls)
+      ),
+    ):
+      result = self.runner.run()
+    self.assertEqual(result['state'], 'COMPLETE')
+    self.assertEqual(calls, [])
+    self.assertEqual(
+      result['groups']['environment']['devices']['kid'], 'UNCHANGED'
+    )
+
+  def test_manual_recovery_stops_only_its_group(self):
+    self.configure_groups()
+    self.runner.state['devices']['bedroom']['manual_recovery_required'] = True
+    calls = []
+    with (
+      self.patch_group_selection({}),
+      patch.object(
+        self.runner, 'deploy', side_effect=self.promotion_deploy(calls)
+      ),
+    ):
+      result = self.runner.run()
+    self.assertEqual(result['state'], 'GROUP_FAILURES')
+    self.assertEqual([name for name, _ in calls], ['dfm'])
+    self.assertEqual(
+      result['groups']['environment']['state'], 'RECOVERY_REQUIRED'
+    )
+
+  def test_follower_rollback_reuses_short_validation_window(self):
+    self.configure_groups(followers=True, dfm=False)
+    self.devices.running = 'bedroom-old'
+    self.devices.fail_new = True
+    durations = []
+    original = self.runner.observe
+
+    def observe(name, manifest, seconds):
+      durations.append(seconds)
+      return original(name, manifest, seconds)
+
+    with (
+      patch.object(self.runner, 'observe', side_effect=observe),
+      patch('rollout.send_email'),
+    ):
+      self.runner.deploy(
+        'bedroom', self.candidate, 'f' * 16, validation_seconds=20
+      )
+    self.assertEqual(durations, [20, 20])
+    self.assertEqual(
+      self.runner.state['devices']['bedroom']['last_result']['outcome'],
+      'ROLLED_BACK',
+    )
+
   def authorize_fleet(self):
     self.config['rollout']['fleet_once'] = {
       'id': 'approved-once',
@@ -413,6 +644,7 @@ class RolloutTests(unittest.TestCase):
 
   def test_fleet_serial_order_completion_and_no_automatic_repeat(self):
     self.authorize_fleet()
+    self.config['rollout']['validation_seconds'] = 900
     with (
       patch('rollout.select_candidate', return_value=(self.candidate, 'new')),
       patch.object(self.runner, 'deploy', return_value=True) as deploy,
@@ -422,6 +654,10 @@ class RolloutTests(unittest.TestCase):
     self.assertEqual(
       [c.args[0] for c in deploy.call_args_list],
       ['bedroom', 'livingroom', 'outside', 'kid'],
+    )
+    self.assertEqual(
+      [c.kwargs['validation_seconds'] for c in deploy.call_args_list],
+      [20, 20, 20, 20],
     )
     self.assertEqual(result['state'], 'COMPLETE')
     self.assertEqual(repeated['state'], 'FLEET_ALREADY_COMPLETE')

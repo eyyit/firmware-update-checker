@@ -58,12 +58,16 @@ def select_candidate(
   root = Path(config['state'])
   check = read_json(root / 'latest-check.json')
   build = read_json(root / 'latest-build.json')
+  profile_failure = 'One or more firmware profiles failed'
   for report, state in [
     (check, 'CHECKED_PARTIAL_COVERAGE'),
     (build, 'COMPLETE_BUILD_ONLY'),
   ]:
     age = now - report.get('ended', 0)
-    if report.get('state') != state or not 0 <= age <= 86400:
+    accepted_state = report.get('state') == state or (
+      report.get('state') == 'FAILED' and report.get('error') == profile_failure
+    )
+    if not accepted_state or not 0 <= age <= 86400:
       raise GateError('Fresh successful check/build required (within 24 h)')
   settings = config['rollout']['devices'][name]
   last = read_json(root / f'{name}-last.json')
@@ -74,7 +78,13 @@ def select_candidate(
   tested = read_json(root / 'runs' / run_id / 'report.json')
   recorded = tested.get('profiles', {}).get(name, {})
   latest = build.get('profiles', {}).get(name, {})
-  if tested.get('state') != 'COMPLETE_BUILD_ONLY' or any(
+  for report in (tested, build):
+    if report.get('profiles', {}).get(name, {}).get('state') == 'FAILED':
+      raise GateError('Requested firmware profile failed its latest run')
+  tested_ok = tested.get('state') == 'COMPLETE_BUILD_ONLY' or (
+    tested.get('state') == 'FAILED' and tested.get('error') == profile_failure
+  )
+  if not tested_ok or any(
     recorded.get(key) != candidate.get(key)
     for key in ['commit', 'image', 'candidate_version', 'sha256', 'state']
   ):
@@ -87,6 +97,12 @@ def select_candidate(
     for key in ['commit', 'image', 'candidate_version', 'sha256', 'state']
   ):
     raise GateError('Latest build does not match this candidate')
+  for report in (check, build):
+    if (
+      report.get('state') == 'FAILED'
+      and report.get('profiles', {}).get(name, {}).get('state') == 'FAILED'
+    ):
+      raise GateError('Requested firmware profile failed its latest run')
   if (
     candidate.get('state') != 'HOST_TESTED_AWAITING_RELEASE_REVIEW'
     or candidate.get('deployable') is not False
@@ -228,7 +244,10 @@ class Runner:
         # A single failed HTTP request is retried. Three consecutive failed
         # polls fail acceptance; monotonic uptime still detects a reboot.
       if self.clock() >= complete_by:
-        raise GateError('Continuous healthy observation exceeded 1200 s limit')
+        raise GateError(
+          'Continuous healthy observation exceeded '
+          f'{self.settings.get("reconnect_seconds", 300) + seconds} s limit'
+        )
       if started is None and self.clock() >= connect_by:
         raise GateError(
           'No verified fresh readings within 300 s; actual unavailable '
@@ -267,27 +286,34 @@ class Runner:
       self.finish('BLOCKED', reason)
       return
     previous = active['previous']
+    validation_seconds = active.get(
+      'validation_seconds', self.settings.get('validation_seconds', 900)
+    )
+    recovery_timeout = (
+      validation_seconds + self.settings.get('reconnect_seconds', 300) + 60
+    )
     rollback_started = active.get('rollback_started', False)
     try:
       verify_manifest(previous)
       if rollback_started:
         # Process died during recovery: inspect first; never repeat a write.
-        self.transition('ROLLBACK_VERIFY', 1500)
+        self.transition('ROLLBACK_VERIFY', recovery_timeout)
       else:
         self.transition('ROLLBACK_UPLOAD', 600, rollback_started=True)
         self.devices.upload(name, previous)
-        self.transition('ROLLBACK_VERIFY', 1500)
+        self.transition('ROLLBACK_VERIFY', recovery_timeout)
       health = self.observe(
         name,
         previous,
-        self.settings.get('validation_seconds', 900),
+        validation_seconds,
       )
       device['baseline'] = previous
       device['last_health'] = health
       detail = (
         f'{reason}\nKnown-good firmware restored and fresh readings '
         f'verified: {json.dumps(health, sort_keys=True)}. '
-        'The failed candidate is quarantined; no further devices updated.'
+        'The failed candidate is quarantined; no further devices in this '
+        'firmware group were updated.'
       )
       self.queue(
         f'{name}: update failed; rollback recovered fresh readings',
@@ -305,7 +331,7 @@ class Runner:
         f'{reason}\nRollback could not be verified ({type(exc).__name__}). '
         'Actual verified readings: unavailable; expected fresh sensor '
         'values and known-good firmware. Physical recovery may be needed. '
-        'Automatic deployment is halted.'
+        'Automatic deployment is halted for this firmware group.'
       )
       device['manual_recovery_required'] = True
       self.queue(
@@ -315,9 +341,18 @@ class Runner:
       )
       self.finish('RECOVERY_REQUIRED', detail)
 
-  def deploy(self, name: str, candidate: dict, fingerprint: str) -> bool:
+  def deploy(
+    self,
+    name: str,
+    candidate: dict,
+    fingerprint: str,
+    validation_seconds: int | None = None,
+  ) -> bool:
     device = self.state['devices'][name]
     previous = device['baseline']
+    validation_seconds = validation_seconds or self.settings.get(
+      'validation_seconds', 900
+    )
     verify_manifest(previous)
     self.devices.health(name, previous)
     identifier = f'{int(self.clock())}-{name}-{fingerprint[:12]}'
@@ -331,6 +366,7 @@ class Runner:
       'candidate': candidate,
       'phase': 'PREPARING',
       'started': self.clock(),
+      'validation_seconds': validation_seconds,
       'deadline': self.clock() + 5400,
     }
     self.save()
@@ -341,19 +377,18 @@ class Runner:
       atomic_json(release / 'manifest.json', manifest)
       self.transition('UPLOAD', 600, manifest=manifest)
       self.devices.upload(name, manifest)
-      self.transition('VERIFY', 1500)
-      health = self.observe(
-        name,
-        manifest,
-        self.settings.get('validation_seconds', 900),
+      self.transition(
+        'VERIFY',
+        validation_seconds + self.settings.get('reconnect_seconds', 300) + 60,
       )
+      health = self.observe(name, manifest, validation_seconds)
       device['baseline'] = manifest
       device['last_health'] = health
       self.save()
       detail = (
         f'Framework {previous["dependency_version"]} → '
         f'{manifest["dependency_version"]}. '
-        f'Firmware identity confirmed; {self.settings.get("validation_seconds", 900)} s '
+        f'Firmware identity confirmed; {validation_seconds} s '
         'of healthy operation completed. '
         f'Readings: {json.dumps(health, sort_keys=True)}. '
         'Previous production image retained for recovery.'
@@ -375,7 +410,13 @@ class Runner:
       self.recover(reason)
       return False
 
-  def run(self, *, watchdog: bool = False, fleet_once: bool = False) -> dict:
+  def run(
+    self,
+    *,
+    watchdog: bool = False,
+    fleet_once: bool = False,
+    group: str | None = None,
+  ) -> dict:
     if self.state.get('active'):
       name = self.state['active']['device']
       self.recover('Previous deployment runner stopped before acceptance')
@@ -387,6 +428,26 @@ class Runner:
       return {'state': 'IDLE'}
     if not self.settings.get('enabled'):
       return {'state': 'DISABLED'}
+    configured_groups = self.settings.get('groups')
+    if configured_groups and not fleet_once:
+      if group and group not in configured_groups:
+        return {'state': 'INVALID_GROUP', 'group': group}
+      selected = (
+        {group: configured_groups[group]} if group else configured_groups
+      )
+      group_results = {
+        group_name: self.run_group(group_name, setting)
+        for group_name, setting in selected.items()
+      }
+      failed = any(
+        result.get('state') != 'COMPLETE' for result in group_results.values()
+      )
+      return {
+        'state': 'GROUP_FAILURES' if failed else 'COMPLETE',
+        'groups': group_results,
+      }
+    if group:
+      return {'state': 'INVALID_GROUP', 'group': group}
     for name, device in self.state['devices'].items():
       if device.get('manual_recovery_required'):
         return {'state': 'RECOVERY_REQUIRED', 'device': name}
@@ -447,7 +508,15 @@ class Runner:
           continue
         if fingerprint in device.get('quarantined', {}):
           return {'state': 'QUARANTINED', 'device': name}
-        if not self.deploy(name, candidate, fingerprint):
+        validation_seconds = (
+          20 if fleet_once else self.settings.get('validation_seconds', 900)
+        )
+        if not self.deploy(
+          name,
+          candidate,
+          fingerprint,
+          validation_seconds=validation_seconds,
+        ):
           results[name] = 'FAILED'
         else:
           results[name] = 'UPDATED'
@@ -477,12 +546,116 @@ class Runner:
       self.save()
     return {'state': 'COMPLETE', 'devices': results}
 
+  def run_group(self, group_name: str, setting: dict) -> dict:
+    """Run a full canary, then brief checks for matching followers."""
+    canary = setting['canary']
+    devices = [canary, *setting.get('followers', [])]
+    for name in devices:
+      if self.state['devices'].get(name, {}).get('manual_recovery_required'):
+        return {
+          'state': 'RECOVERY_REQUIRED',
+          'device': name,
+          'devices': {},
+        }
+    results = {}
+    canary_candidate = None
+    for index, name in enumerate(devices):
+      device = self.state['devices'].get(name, {})
+      if device.get('manual_recovery_required'):
+        return {
+          'state': 'RECOVERY_REQUIRED',
+          'device': name,
+          'devices': results,
+        }
+      try:
+        baseline = device['baseline']
+        verify_manifest(baseline)
+        candidate, fingerprint = select_candidate(
+          self.config, name, baseline, self.clock()
+        )
+        # Same dependency version means no firmware write, even when source
+        # metadata advanced. This lets an already-current follower remain put.
+        if fingerprint == 'UNCHANGED':
+          results[name] = 'UNCHANGED'
+          if index == 0:
+            canary_candidate = candidate
+          continue
+        if index:
+          canary_device = self.state['devices'].get(canary, {})
+          accepted = canary_device.get('baseline', {})
+          if (
+            canary_device.get('last_result', {}).get('outcome') != 'UPDATED'
+            or canary_candidate is None
+            or any(
+              accepted.get(field) != canary_candidate.get(candidate_field)
+              for field, candidate_field in [
+                ('commit', 'commit'),
+                ('image', 'image'),
+                ('dependency_version', 'candidate_version'),
+              ]
+            )
+          ):
+            raise GateError('Accepted canary does not match follower candidate')
+          if any(
+            candidate.get(field) != canary_candidate.get(field)
+            for field in ('commit', 'image', 'candidate_version')
+          ):
+            raise GateError('Follower candidate differs from accepted canary')
+          self.devices.health(canary, accepted)
+        if fingerprint in device.get('quarantined', {}):
+          raise GateError('Candidate is quarantined after a failed deployment')
+        validation_seconds = (
+          self.settings.get('validation_seconds', 900)
+          if index == 0
+          else setting.get('follower_validation_seconds', 20)
+        )
+        if index and validation_seconds < 2 * self.settings.get(
+          'poll_seconds', 10
+        ):
+          raise GateError(
+            'Follower validation must include at least three polls'
+          )
+        deployed = self.deploy(
+          name, candidate, fingerprint, validation_seconds=validation_seconds
+        )
+        if not deployed:
+          results[name] = 'FAILED'
+        else:
+          results[name] = 'UPDATED'
+          if index == 0:
+            canary_candidate = candidate
+      except (
+        KeyError,
+        OSError,
+        ValueError,
+        RuntimeError,
+        subprocess.SubprocessError,
+      ) as exc:
+        reason = safe_reason(exc)
+        self.queue(
+          f'{name}: firmware update blocked; device unchanged',
+          'Actual release gates: incomplete; expected all checks passed. '
+          + reason,
+          [group_name, name, 'gate', reason],
+        )
+        self.flush()
+        return {'state': 'BLOCKED', 'device': name, 'reason': reason}
+      self.flush()
+      if results.get(name) == 'FAILED':
+        return {
+          'state': 'STOPPED_AFTER_FAILURE',
+          'device': name,
+          'devices': results,
+        }
+    return {'state': 'COMPLETE', 'devices': results}
+
 
 def main() -> None:
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument(
     '--config', type=Path, default=Path(__file__).with_name('config.json')
   )
+  parser.add_argument('--group', choices=['environment', 'dfm'])
   mode = parser.add_mutually_exclusive_group()
   mode.add_argument('--watchdog', action='store_true')
   mode.add_argument('--fleet-once', action='store_true')
@@ -532,7 +705,11 @@ def main() -> None:
       except BlockingIOError:
         print(json.dumps({'state': 'BUILD_BUSY'}))
         return
-      result = runner.run(watchdog=args.watchdog, fleet_once=args.fleet_once)
+      result = runner.run(
+        watchdog=args.watchdog,
+        fleet_once=args.fleet_once,
+        group=args.group,
+      )
     print(json.dumps(result))
     if result['state'] in {
       'BLOCKED',
@@ -541,6 +718,8 @@ def main() -> None:
       'STOPPED_AFTER_FAILURE',
       'FLEET_NOT_AUTHORIZED',
       'CANARY_NOT_ACCEPTED',
+      'GROUP_FAILURES',
+      'INVALID_GROUP',
     }:
       raise SystemExit(1)
 

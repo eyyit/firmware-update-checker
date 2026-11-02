@@ -5,12 +5,12 @@ remain isolated from the separately enabled production deployment runner.
 
 ## Approved production pilots
 
-`rollout.py` implements explicitly approved automatic stable-patch updates for
-Office and the DFM HVAC monitor. Bedroom, Livingroom, Outside and Kid have a
-separate explicit one-time fleet command; normal unattended scheduling remains
-Office and DFM only. Fleet rollout is an authorized capability, not a claim
-that those devices have been updated. Production configuration and secrets
-remain private; the public example does not enable deployment. See
+`rollout.py` implements stable-patch updates by firmware family. Office is the
+environment canary: after its full acceptance test, Bedroom, Livingroom,
+Outside and Kid receive the same accepted release with brief health checks.
+DFM is a separate one-device group and always runs its own full acceptance test.
+Production configuration and secrets remain private; the public example does
+not enable deployment. See
 `PRODUCTION-ROLLOUT.md` for gates, recovery limitations and operator commands.
 
 ## Local configuration
@@ -48,16 +48,18 @@ when that succeeds does it call `run-weekly.sh` from this repository:
 1. Check upstream releases, public advisories and the vendor bulletin index.
 2. If the check succeeds, test and build eligible stable patch candidates.
 3. Send changed review/failure/candidate notices through the existing mail relay.
-4. Run the enabled production pilots serially: Office, then DFM. Unchanged
-   production framework/source inputs are skipped.
+4. Evaluate the environment group: Office canary, then its four followers.
+5. Independently evaluate DFM with its own canary acceptance test.
+   Unchanged production releases are skipped.
 
-The weekly job never runs `--fleet-once`. The separate fleet command requires
-an enabled, unexpired private authorization and an Office canary whose accepted
-version, source commit and image exactly match that authorization. The four
-remaining climate devices then run serially through the same deployment,
-15-minute acceptance and rollback gates. A completed authorization ID is
-recorded to prevent replay; interrupted or failed runs stop for recovery or
-review.
+The environment group shares one full hardware test on Office. Followers must
+match the accepted canary's source, framework version and image, and pass short
+post-update firmware-identity, fresh-data and Prometheus checks. They do not
+repeat the 15-minute canary test. A failed canary blocks its followers. A failed
+follower stops the rest of that group and invokes recovery. DFM never inherits
+Office's result. An unaffected group can proceed after another group's failure,
+but the overall job still reports failure. Failed or stale results never qualify
+for deployment. The legacy `--fleet-once` path is not scheduled.
 
 The source checkouts remain separate from Docker maintenance. Build workers
 start for the job and are removed afterward. No firmware service is added to

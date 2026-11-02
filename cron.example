@@ -1,13 +1,13 @@
 # Integration example for the root crontab (verify the host timezone).
 # Docker maintenance must succeed before firmware checks, builds and the normal
-# Office/DFM production pilots run. Do not install a second Monday job.
+# grouped environment/DFM rollout runs. Do not install a second Monday job.
 0 9 * * MON /path/to/docker/run-monday-maintenance.sh
 # Standalone option for hosts without the Docker maintenance repository:
 # 0 9 * * MON /path/to/firmware-rollout/run-weekly.sh >> /path/to/logs/firmware-rollout.log 2>&1
 # Recovery/status watchdog only: resumes interrupted recovery, sends overdue
 # alerts, and retries outcome mail. It never starts a deployment.
 */5 * * * * /usr/bin/python3 -B /path/to/firmware-rollout/rollout.py --watchdog >> /path/to/logs/firmware-rollout-watchdog.log 2>&1
-# One-time Bedroom/Livingroom/Outside/Kid fleet rollouts require operator action
-# after canary acceptance and are intentionally absent from cron.
+# Office is the environment canary; its followers use short post-update checks.
+# DFM has its own full canary test. Do not schedule the legacy --fleet-once path.
 # /etc/cron.d files additionally require a user after the weekday field:
 # */5 * * * * root /usr/bin/python3 -B /path/to/firmware-rollout/rollout.py --watchdog

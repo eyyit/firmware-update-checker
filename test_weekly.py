@@ -46,8 +46,8 @@ class WeeklySequenceTests(unittest.TestCase):
   def test_check_failure_prevents_build_and_deploy(self):
     self.assertEqual(self.exercise('check'), (7, ['check']))
 
-  def test_build_failure_prevents_deploy(self):
-    self.assertEqual(self.exercise('build'), (7, ['check', 'build']))
+  def test_build_failure_still_runs_guarded_group_selection(self):
+    self.assertEqual(self.exercise('build'), (7, ['check', 'build', 'rollout']))
 
   def test_deployment_failure_propagates_to_cron_monitor(self):
     self.assertEqual(

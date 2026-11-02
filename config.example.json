@@ -32,6 +32,17 @@
   "rollout": {
     "enabled": false,
     "devices": {},
+    "groups": {
+      "environment": {
+        "canary": "office",
+        "followers": ["bedroom", "livingroom", "outside", "kid"],
+        "follower_validation_seconds": 20
+      },
+      "dfm": {
+        "canary": "dfm",
+        "followers": []
+      }
+    },
     "reconnect_seconds": 300,
     "validation_seconds": 900,
     "poll_seconds": 10
