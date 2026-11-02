@@ -3,8 +3,8 @@
 Approved on 2026-11-02: unattended Office environment-sensor and DFM HVAC monitor
 patch updates, recovery and email outcomes. A separate one-time fleet rollout
 for Bedroom, Livingroom, Outside and Kid is also authorized under the gates
-below; it has not yet been performed. Routine unattended scheduling remains
-Office and DFM only.
+below. Its completion is recorded in the private production journal. Routine
+unattended scheduling remains Office and DFM only.
 
 ## Process and host
 
@@ -68,9 +68,11 @@ On failure, stop the serial rollout and quarantine the candidate. Restore the
 retained previous production image once and apply the same acceptance checks.
 An interrupted rollback is inspected without repeating a flash. If recovery
 cannot be verified, halt that device pending operator recovery. DFM retains its
-own boot-time rollback gate. Office has no guaranteed dual-slot rollback: if a
-failure removes Wi-Fi/OTA, physical USB recovery may be necessary. This limitation
-was explicitly accepted; software tests do not prove power-loss recovery.
+own boot-time rollback gate. The ESP8266 climate sensors have no guaranteed
+dual-slot rollback: if a failure removes Wi-Fi/OTA, physical USB recovery may be
+necessary. This limitation was accepted before the Office pilot; the fleet uses
+the same bounded recovery approach. Software tests do not prove power-loss
+recovery.
 
 State, manifests, artifacts, private inputs and the email outbox are under
 `<configured state>/production`, outside Git and test-run pruning. Device outcome

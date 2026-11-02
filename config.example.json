@@ -14,8 +14,8 @@
     },
     "esphome": {
       "repository": "esphome/esphome",
-      "version": "2026.10.0",
-      "image": "ghcr.io/esphome/esphome@sha256:1dff19a59070cdb523b76576cdc74d200f862d43c1407809088855920cf57145",
+      "version": "2026.10.1",
+      "image": "ghcr.io/esphome/esphome@sha256:eab8cd6b4f51077c3883af4cedc058280ddc34a94f3b2ffee23e9d2cd5f1db64",
       "latest_stable_only": true
     }
   },
@@ -29,6 +29,13 @@
   ],
   "test_image_tag": "local/firmware-tests:maintained",
   "isolate_online_builds": true,
+  "rollout": {
+    "enabled": false,
+    "devices": {},
+    "reconnect_seconds": 300,
+    "validation_seconds": 900,
+    "poll_seconds": 10
+  },
   "notifications": {
     "enabled": false,
     "to": [
