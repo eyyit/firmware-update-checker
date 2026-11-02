@@ -7,6 +7,18 @@ def presentation(title: str) -> tuple[str, str, str]:
   lower = title.lower()
   if 'recovered' in lower:
     return 'Recovered', '#18704a', 'No action needed unless the issue returns.'
+  if 'fresh readings verified' in lower:
+    return (
+      'Updated',
+      '#18704a',
+      'No action needed. The update passed its observation period.',
+    )
+  if 'blocked' in lower or 'rollback failed' in lower:
+    return (
+      'Action needed',
+      '#a42b32',
+      'Automatic updates stopped. Review the failed gate or recovery result.',
+    )
   if 'candidate' in lower:
     return (
       'Test candidate',
@@ -93,8 +105,9 @@ def render_email(
       item['title'] + '\n' + item['detail'] + '\n\nYOUR NEXT STEP\n' + action
     )
   footer = (
-    'No automatic deployment. Test candidates still need release and '
-    'hardware review. Security advisory coverage is partial.'
+    'Automatic deployment is limited to explicitly enabled production pilots '
+    'that pass release gates. Test artifacts cannot be flashed. '
+    'Security advisory coverage is partial.'
   )
   html = (
     '<!doctype html><html lang="en"><head><meta charset="utf-8">'

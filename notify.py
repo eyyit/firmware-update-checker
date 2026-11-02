@@ -110,6 +110,41 @@ def collect_events(config: dict, now: float) -> dict:
       review = dependency.get('support_expired') or (
         dependency.get('support_status') == 'update_requires_review'
       )
+      rollout = config.get('rollout', {})
+      pilots = rollout.get('devices', {}) if rollout.get('enabled') else {}
+      pilot = next(
+        (
+          (device, settings)
+          for device, settings in pilots.items()
+          if settings.get('dependency') == name
+        ),
+        None,
+      )
+      if pilot:
+        device, policy = pilot
+        production = read_json(root / 'production/state.json')
+        pinned = (
+          production.get('devices', {})
+          .get(device, {})
+          .get('baseline', {})
+          .get('dependency_version', pinned)
+        )
+        advisories = [
+          a
+          for a in advisories
+          if a['id'] not in policy.get('reviewed_advisories', [])
+        ]
+        current_series = tuple(map(int, re.findall(r'\d+', pinned)[:2]))
+        latest_series = tuple(map(int, re.findall(r'\d+', latest or '')[:2]))
+        review = bool(
+          dependency.get('support_expired')
+          or advisories
+          or latest_series > current_series
+        )
+        if not review:
+          # Eligible patches are handled by the production runner, which
+          # reports success, quarantine or the exact blocking release gate.
+          continue
       if not (
         (candidate and candidate != pinned)
         or (latest and latest != pinned)
@@ -130,8 +165,9 @@ def collect_events(config: dict, now: float) -> dict:
         f'Latest stable overall: {latest}.\n'
         f'{len(advisories)} potentially relevant public advisories; '
         'applicability needs review. Newer series are not automatically '
-        'accepted.\nReview the report, then schedule a test build if needed. '
-        'Do not flash test artifacts.',
+        'accepted.\nEnabled production pilots handle approved patch updates '
+        'automatically after their release gates pass. Other changes require '
+        'review. Test artifacts cannot be flashed.',
         identity,
       )
     report = read_json(root / 'latest-check.json')
@@ -147,6 +183,10 @@ def collect_events(config: dict, now: float) -> dict:
       )
 
   for profile in config.get('profiles', []):
+    if config.get('rollout', {}).get('enabled'):
+      # Production pilots report their actual outcome separately. Other
+      # devices remain test-only; do not request fleet deployment approval.
+      continue
     name = profile['id']
     if not re.fullmatch(r'[A-Za-z0-9_-]+', name):
       continue

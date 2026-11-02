@@ -1,6 +1,13 @@
-# Integration example for the root crontab (host timezone must be verified).
-# Docker maintenance must succeed before firmware checks and test builds run.
-# This replaces the existing Monday Docker job; do not install a second copy.
-0 9 * * MON ionice -c3 nice -n 19 /opt/repos/scripts/script_monitor.py /opt/repos/docker/run-monday-maintenance.sh
+# Integration example for the root crontab (verify the host timezone).
+# Docker maintenance must succeed before firmware checks, builds and the normal
+# Office/DFM production pilots run. Do not install a second Monday job.
+0 9 * * MON /path/to/docker/run-monday-maintenance.sh
 # Standalone option for hosts without the Docker maintenance repository:
-# 0 9 * * MON /opt/repos/firmware-update-checker/run-weekly.sh >> /var/log/firmware-update-checker/runner.log 2>&1
+# 0 9 * * MON /path/to/firmware-rollout/run-weekly.sh >> /path/to/logs/firmware-rollout.log 2>&1
+# Recovery/status watchdog only: resumes interrupted recovery, sends overdue
+# alerts, and retries outcome mail. It never starts a deployment.
+*/5 * * * * /usr/bin/python3 -B /path/to/firmware-rollout/rollout.py --watchdog >> /path/to/logs/firmware-rollout-watchdog.log 2>&1
+# One-time Bedroom/Livingroom/Outside/Kid fleet rollouts require operator action
+# after canary acceptance and are intentionally absent from cron.
+# /etc/cron.d files additionally require a user after the weekday field:
+# */5 * * * * root /usr/bin/python3 -B /path/to/firmware-rollout/rollout.py --watchdog

@@ -1,7 +1,17 @@
 # Firmware builder and tester
 
-Host-side orchestration with short-lived Docker workers. No permanent service,
-database, web UI, firmware upload command, or production signing key is required.
+Host-side orchestration with short-lived Docker workers. Checks and test builds
+remain isolated from the separately enabled production deployment runner.
+
+## Approved production pilots
+
+`rollout.py` implements explicitly approved automatic stable-patch updates for
+Office and the DFM HVAC monitor. Bedroom, Livingroom, Outside and Kid have a
+separate explicit one-time fleet command; normal unattended scheduling remains
+Office and DFM only. Fleet rollout is an authorized capability, not a claim
+that those devices have been updated. Production configuration and secrets
+remain private; the public example does not enable deployment. See
+`PRODUCTION-ROLLOUT.md` for gates, recovery limitations and operator commands.
 
 ## Local configuration
 
@@ -38,14 +48,26 @@ when that succeeds does it call `run-weekly.sh` from this repository:
 1. Check upstream releases, public advisories and the vendor bulletin index.
 2. If the check succeeds, test and build eligible stable patch candidates.
 3. Send changed review/failure/candidate notices through the existing mail relay.
+4. Run the enabled production pilots serially: Office, then DFM. Unchanged
+   production framework/source inputs are skipped.
+
+The weekly job never runs `--fleet-once`. The separate fleet command requires
+an enabled, unexpired private authorization and an Office canary whose accepted
+version, source commit and image exactly match that authorization. The four
+remaining climate devices then run serially through the same deployment,
+15-minute acceptance and rollback gates. A completed authorization ID is
+recorded to prevent replay; interrupted or failed runs stop for recovery or
+review.
 
 The source checkouts remain separate from Docker maintenance. Build workers
 start for the job and are removed afterward. No firmware service is added to
-Compose and nothing is automatically flashed or deployed.
+Compose. Only the separate host deployment step can flash approved devices.
 
 There is no daily check, hourly notification watcher, or separate 11:30 build
 job. Notifications and pending-mail retries are evaluated during scheduled job
-completion. The default stale thresholds are eight days for this weekly cadence;
+completion. A five-minute host watchdog additionally resumes interrupted
+production recovery and retries production outcome mail; it never starts a new
+update. The default stale thresholds are eight days for this weekly cadence;
 without an independent monitor, a completely missed Monday run cannot email
 about itself until something invokes the checker/notifier again.
 
@@ -178,7 +200,11 @@ cron, or its mail relay is down, an external monitor is still required.
 Candidate messages mean test results need human review, not that production
 firmware is ready. Test artifacts may contain fake credentials. Hardware
 acceptance, approved private inputs, signing and deployment remain separate;
-this runner never flashes devices or pushes Git source automatically.
+`orchestrate.py` never flashes devices or pushes Git source automatically.
+When production pilots are enabled, interactive test-candidate emails are
+suppressed in favor of actual production outcome messages. Other devices
+remain test-only during normal scheduled runs. Fleet devices are only eligible
+when the one-time authorization and canary-matching gates pass.
 
 Policy and notification tests run without real email, Docker or firmware:
 

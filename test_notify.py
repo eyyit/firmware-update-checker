@@ -117,6 +117,44 @@ class NotificationTests(unittest.TestCase):
     self.assertIn('stale:check', events)
     self.assertIn('stalled:check', events)
 
+  def test_enabled_pilots_replace_interactive_candidate_notices(self):
+    self.candidate('new')
+    self.config['rollout'] = {'enabled': True}
+    events = n.collect_events(self.config, time.time())
+    self.assertNotIn('candidate:dfm', events)
+
+  def test_automatic_patch_does_not_request_human_review(self):
+    self.config['rollout'] = {
+      'enabled': True,
+      'devices': {
+        'office': {
+          'dependency': 'esphome',
+          'reviewed_advisories': ['known'],
+        }
+      },
+    }
+    self.state['dependencies'] = {
+      'esphome': {
+        'status': 'checked',
+        'pinned': '2026.10.0',
+        'candidate': '2026.10.1',
+        'latest_stable': '2026.10.1',
+        'support_status': 'update_requires_review',
+        'advisories': [{'id': 'known'}],
+      }
+    }
+    self.save()
+    self.assertNotIn(
+      'review:esphome', n.collect_events(self.config, time.time())
+    )
+    self.state['dependencies']['esphome']['latest_stable'] = '2026.11.0'
+    self.save()
+    self.assertIn('review:esphome', n.collect_events(self.config, time.time()))
+    self.state['dependencies']['esphome']['latest_stable'] = '2026.10.1'
+    self.state['dependencies']['esphome']['advisories'].append({'id': 'new'})
+    self.save()
+    self.assertIn('review:esphome', n.collect_events(self.config, time.time()))
+
   def test_wrapper_failures_persist_until_a_successful_wrapper_run(self):
     with patch.object(n, 'send_email', return_value='id'):
       self.assertEqual(

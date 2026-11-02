@@ -11,6 +11,15 @@ import notify as n
 
 
 class HtmlEmailTests(unittest.TestCase):
+  def test_production_outcomes_do_not_request_update_approval(self):
+    for title in [
+      'office: firmware updated; fresh readings verified',
+      'dfm: update failed; rollback recovered fresh readings',
+    ]:
+      _, plain, html = render_email([n.event(title, 'Verified.', title)])
+      self.assertIn('No action needed', plain)
+      self.assertNotIn('No automatic deployment', html)
+
   def test_untrusted_text_is_escaped_and_preview_is_in_both_versions(self):
     events = [n.event('<script>alert(1)</script>', '<img src=x> & details', 1)]
     subject, plain, html = render_email(events, 'PREVIEW 01/14')
