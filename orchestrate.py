@@ -146,6 +146,18 @@ def run(
   return result.stdout.strip()
 
 
+def remove_build_network() -> None:
+  '''Remove the idle build bridge without disconnecting active workers.'''
+  networks = run(
+    [
+      'docker', 'network', 'ls', '--filter', 'name=^firmware-build$',
+      '--format', '{{.Name}}',
+    ]
+  ).splitlines()
+  if 'firmware-build' in networks:
+    run(['docker', 'network', 'rm', 'firmware-build'])
+
+
 def git(repo: str, *args: str) -> str:
   return run(
     [
@@ -727,7 +739,19 @@ def execute(
     ) as exc:
       report.update(state='FAILED', error=str(exc))
     finally:
+      if mode == 'build' and config.get('isolate_online_builds'):
+        try:
+          remove_build_network()
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+          cleanup_error = f'Build network cleanup failed: {exc}'
+          if report['state'] == 'FAILED':
+            report['error'] += f'; {cleanup_error}'
+          else:
+            report.update(state='FAILED', error=cleanup_error)
+          state[mode]['ok'] = False
+          state[mode]['success'] = previous_success
       state[mode]['running'] = False
+
       report['ended'] = time.time()
       atomic_json(directory / 'report.json', report)
       atomic_json(root / ('latest-' + mode + '.json'), report)

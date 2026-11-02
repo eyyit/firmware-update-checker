@@ -79,7 +79,7 @@ worker. No worker mounts the Docker socket. Online compilation uses a dedicated
 `firmware-build` bridge with private IPv4 destinations and host access blocked;
 IPv6 is disabled by scoped firewall rules. Public DNS is explicit. Offline tests
 stay on network `none`. `ensure-network.sh` reinstates these rules before builds;
-it does not change VLANs or existing containers. Source is a clean Git archive;
+it does not change VLANs or existing containers. After each build attempt, the runner removes the idle firmware-build bridge while holding the global run lock. Later builds recreate it and reinstate idempotent firewall rules. Removal is never forced; Docker refuses while a container is attached, and the run reports cleanup failure. SIGKILL or host loss can bypass cleanup; verify no worker is active before manually removing a leftover bridge. Source is a clean Git archive;
 uncommitted tracked changes block a build.
 
 DFM: run the real C/Python/JS suite in a dedicated test image, using cJSON from

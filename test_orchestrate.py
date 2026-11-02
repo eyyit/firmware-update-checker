@@ -209,6 +209,67 @@ class PolicyTests(unittest.TestCase):
       with self.assertRaises(ValueError):
         m.vendor_index()
 
+  def test_build_network_cleanup_removes_idle_bridge(self):
+    with patch.object(m, 'run', side_effect=['firmware-build\n', 'firmware-build']) as run:
+      m.remove_build_network()
+    self.assertEqual(run.call_args.args[0], ['docker', 'network', 'rm', 'firmware-build'])
+
+  def test_build_network_cleanup_skips_absent_bridge(self):
+    with patch.object(m, 'run', return_value='') as run:
+      m.remove_build_network()
+    run.assert_called_once()
+
+  def test_build_network_cleanup_reports_attached_container(self):
+    with patch.object(m, 'run', side_effect=['firmware-build', RuntimeError('active endpoint')]) as run:
+      with self.assertRaisesRegex(RuntimeError, 'active endpoint'):
+        m.remove_build_network()
+    self.assertEqual(run.call_args.args[0], ['docker', 'network', 'rm', 'firmware-build'])
+
+  def test_build_cleanup_failure_marks_successful_run_failed(self):
+    with tempfile.TemporaryDirectory() as directory:
+      root = Path(directory)
+      config = {
+        'state': str(root), 'metrics': str(root / 'metrics.prom'),
+        'minimum_free_bytes': 0, 'dependencies': {}, 'profiles': [],
+        'test_image': 'sha256:test', 'isolate_online_builds': True,
+      }
+      with patch.object(m, 'discover', return_value={}), patch.object(m, 'git', return_value='a' * 40), patch.object(m, 'remove_build_network', side_effect=RuntimeError('active worker')) as cleanup:
+        result = m.execute(config, 'build')
+      cleanup.assert_called_once()
+      self.assertEqual(result['state'], 'FAILED')
+      self.assertIn('cleanup failed', result['error'].lower())
+      status = json.loads((root / 'status.json').read_text())['build']
+      self.assertFalse(status['ok'])
+      self.assertEqual(status['success'], 0)
+      self.assertFalse(status['running'])
+
+  def test_build_cleanup_failure_preserves_original_failure(self):
+    with tempfile.TemporaryDirectory() as directory:
+      root = Path(directory)
+      config = {
+        'state': str(root), 'metrics': str(root / 'metrics.prom'),
+        'minimum_free_bytes': 0, 'dependencies': {}, 'profiles': [],
+        'test_image': 'sha256:test', 'isolate_online_builds': True,
+      }
+      with patch.object(m, 'discover', side_effect=RuntimeError('build stage failed')), patch.object(m, 'git', return_value='a' * 40), patch.object(m, 'remove_build_network', side_effect=RuntimeError('active worker')):
+        result = m.execute(config, 'build')
+      self.assertEqual(result['state'], 'FAILED')
+      self.assertIn('build stage failed', result['error'])
+      self.assertIn('cleanup failed', result['error'].lower())
+
+  def test_check_mode_does_not_remove_build_network(self):
+    with tempfile.TemporaryDirectory() as directory:
+      root = Path(directory)
+      config = {
+        'state': str(root), 'metrics': str(root / 'metrics.prom'),
+        'minimum_free_bytes': 0, 'dependencies': {}, 'profiles': [],
+        'test_image': 'sha256:test', 'isolate_online_builds': True,
+      }
+      with patch.object(m, 'discover', return_value={}), patch.object(m, 'git', return_value='a' * 40), patch.object(m, 'remove_build_network') as cleanup:
+        result = m.execute(config, 'check')
+      cleanup.assert_not_called()
+      self.assertEqual(result['state'], 'CHECKED_PARTIAL_COVERAGE')
+
   def test_online_workers_use_only_restricted_network(self):
     with tempfile.TemporaryDirectory() as directory:
       with patch.object(m, 'run') as run, patch.object(m.subprocess, 'run'):
