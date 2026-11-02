@@ -251,6 +251,33 @@ hvac_filter_build_info{version="0.4.3-dev",board="xiao-esp32c6"} 1
     with self.assertRaises(devices.DeviceError):
       agent.upload('office', {'deployable': False, 'artifact': 'fake.bin'})
 
+  def test_upload_rejects_other_room_manifest_before_any_device_command(self):
+    agent = devices.Devices(
+      {
+        'rollout': {
+          'devices': {
+            'bedroom': {},
+            'livingroom': {},
+          }
+        }
+      }
+    )
+    agent._run = Mock()
+    for identity in ['bedroom', None]:
+      with (
+        self.subTest(identity=identity),
+        self.assertRaises(devices.DeviceError),
+      ):
+        agent.upload(
+          'livingroom',
+          {
+            'deployable': True,
+            'device': identity,
+            'artifact': 'unused.bin',
+          },
+        )
+    agent._run.assert_not_called()
+
   def test_tampered_office_artifact_is_rejected_before_subprocess(self):
     with tempfile.TemporaryDirectory() as temp:
       root = Path(temp)

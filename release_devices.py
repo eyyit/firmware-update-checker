@@ -756,6 +756,13 @@ class Devices:
     """Upload an authenticated candidate; candidate manifests only."""
     if manifest.get('deployable') is not True:
       raise DeviceError('Refusing to upload a test-only firmware artifact')
+    identity = manifest.get('device')
+    if identity is not None and identity != name:
+      raise DeviceError('Firmware manifest belongs to a different device')
+    if name in CLIMATE_DEVICES and name != 'office' and identity != name:
+      raise DeviceError(
+        'Fleet firmware manifest requires explicit device identity'
+      )
     artifact = Path(manifest['artifact'])
     if not artifact.is_file() or hashlib.sha256(
       artifact.read_bytes()
