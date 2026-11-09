@@ -11,14 +11,124 @@ import notify as n
 
 
 class HtmlEmailTests(unittest.TestCase):
+  def test_legacy_series_policy_does_not_make_security_review_optional(self):
+    _, plain, _ = render_email(
+      [
+        n.event(
+          'idf: update or security review needed',
+          '1 potentially relevant public advisories; applicability needs review. '
+          'Newer series are not automatically accepted.',
+          'legacy-review',
+        )
+      ]
+    )
+    self.assertNotIn('Optional compatibility review', plain)
+
+  def test_json_readings_are_pretty_in_both_email_versions(self):
+    event = n.event(
+      'dfm: firmware updated; fresh readings verified',
+      'Readings: {"temperature":21.5,"nested":{"ok":true,'
+      '"missing":null,"small":1e-6}}.',
+      'stable',
+    )
+    subject, plain, html = render_email([event])
+    self.assertIn('AirScape DFM ventilation monitor', subject)
+    self.assertIn('"temperature": 21.5', plain)
+    self.assertIn('    "ok": true', plain)
+    self.assertIn('"small": 1e-06', plain)
+    self.assertIn('<pre', html)
+    self.assertIn(
+      '<span style="color:#174ea6">&quot;temperature&quot;</span>', html
+    )
+    self.assertIn('<span style="color:#7b1fa2">true</span>', html)
+    self.assertIn('No action needed', plain)
+    self.assertLess(plain.index('YOUR NEXT STEP'), plain.index('Readings:'))
+    self.assertLess(html.index('Your next step'), html.index('<pre'))
+
+  def test_hostile_json_strings_stay_escaped_and_invalid_json_stays_text(self):
+    _, _, html = render_email(
+      [n.event('dfm: check', '{"message":"<script>&"}', 'json')]
+    )
+    self.assertNotIn('<script>', html)
+    self.assertIn('&lt;script&gt;&amp;', html)
+    _, plain, html = render_email(
+      [n.event('dfm: check', 'Readings: {not valid JSON', 'invalid')]
+    )
+    self.assertIn('Readings: {not valid JSON', plain)
+    self.assertNotIn('<pre', html)
+
+  def test_review_presentation_prioritizes_advisories_and_support_expiry(self):
+    _, newer_only, _ = render_email(
+      [
+        n.event(
+          'idf: ESP-IDF platform software newer series available',
+          'Optional compatibility review: newer series v6.0.3 is available.',
+          'newer',
+        )
+      ]
+    )
+    self.assertIn('Optional compatibility review', newer_only)
+    self.assertIn('AirScape DFM ventilation monitor', newer_only)
+
+    _, with_advisory, _ = render_email(
+      [
+        n.event(
+          'idf: ESP-IDF security applicability review',
+          'Optional compatibility review: newer series v6.0.3 is available. '
+          '2 unreviewed public advisories are listed; '
+          'applicability is unknown.',
+          'advisory',
+        )
+      ]
+    )
+    self.assertIn('Applicability review', with_advisory)
+    self.assertNotIn('no unreviewed advisories were reported', with_advisory)
+
+    _, expired, _ = render_email(
+      [
+        n.event(
+          'idf: ESP-IDF supported-version review',
+          'Support expired for configured baseline v5.5.6.',
+          'expired',
+        )
+      ]
+    )
+    self.assertIn('Supported-version review', expired)
+
+  def test_rollback_recovery_and_unverified_recovery_actions_differ(self):
+    _, recovered, _ = render_email(
+      [n.event('dfm: update failed; rollback recovered fresh readings', '', 1)]
+    )
+    _, uncertain, _ = render_email(
+      [n.event('dfm: rollback failed; readings unavailable', '', 2)]
+    )
+    self.assertIn('known-good firmware', recovered)
+    self.assertIn('before a retry', recovered)
+    self.assertIn('arrange physical recovery', uncertain)
+    self.assertNotIn('No action needed', uncertain)
+
   def test_production_outcomes_do_not_request_update_approval(self):
-    for title in [
-      'office: firmware updated; fresh readings verified',
-      'dfm: update failed; rollback recovered fresh readings',
-    ]:
-      _, plain, html = render_email([n.event(title, 'Verified.', title)])
-      self.assertIn('No action needed', plain)
-      self.assertNotIn('No automatic deployment', html)
+    _, plain, _ = render_email(
+      [
+        n.event(
+          'office: firmware updated; fresh readings verified',
+          'Verified.',
+          'success',
+        )
+      ]
+    )
+    self.assertIn('No action needed', plain)
+    _, plain, _ = render_email(
+      [
+        n.event(
+          'dfm: update failed; rollback recovered fresh readings',
+          'Known-good firmware restored.',
+          'rollback',
+        )
+      ]
+    )
+    self.assertIn('review the quarantined candidate', plain)
+    self.assertNotIn('No action needed', plain)
 
   def test_untrusted_text_is_escaped_and_preview_is_in_both_versions(self):
     events = [n.event('<script>alert(1)</script>', '<img src=x> & details', 1)]

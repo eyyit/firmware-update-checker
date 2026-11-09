@@ -77,6 +77,80 @@ class NotificationTests(unittest.TestCase):
       self.save()
       self.assertEqual(n.notify(self.config)['event_count'], 1)
 
+  def test_idf_newer_series_is_optional_not_a_zero_advisory_alarm(self):
+    self.config['rollout'] = {
+      'enabled': True,
+      'devices': {'dfm': {'dependency': 'idf', 'reviewed_advisories': []}},
+    }
+    self.state['dependencies'] = {
+      'idf': {
+        'status': 'checked',
+        'pinned': 'v5.5.6',
+        'candidate': 'v5.5.6',
+        'latest_stable': 'v6.0.3',
+        'advisories': [],
+      }
+    }
+    (self.root / 'production').mkdir()
+    n.atomic_json(
+      self.root / 'production/state.json',
+      {'devices': {'dfm': {'baseline': {'dependency_version': 'v5.5.6'}}}},
+    )
+    self.save()
+    item = n.collect_events(self.config, time.time())['review:idf']
+    self.assertIn('AirScape DFM ventilation monitor', item['title'])
+    self.assertIn('ESP-IDF platform software', item['title'])
+    self.assertIn('Optional compatibility review', item['detail'])
+    self.assertIn('No newer eligible patch', item['detail'])
+    self.assertNotIn('0 advisories', item['detail'])
+
+    title, detail = n.dependency_review_detail(
+      'idf',
+      'v5.5.6',
+      'v5.5.6',
+      'v6.0.3',
+      [{'id': 'GHSA-test'}],
+      {'status': 'checked'},
+    )
+    self.assertIn('security applicability review', title)
+    self.assertIn('applicability to the AirScape DFM', detail)
+
+    title, detail = n.dependency_review_detail(
+      'idf',
+      'v5.5.6',
+      'v5.5.6',
+      'v6.0.3',
+      [],
+      {'support_expired': True},
+    )
+    self.assertIn('supported-version review', title)
+    self.assertIn('Supported-version review required', detail)
+
+    title, detail = n.dependency_review_detail(
+      'idf',
+      'v5.5.5',
+      'v5.5.6',
+      'v5.5.6',
+      [],
+      {'support_status': 'update_requires_review'},
+    )
+    self.assertNotIn('supported-version review', title)
+    self.assertNotIn('support period', detail)
+    self.assertIn('Eligible patch: v5.5.6', detail)
+
+  def test_review_copy_rejects_older_patch_and_leads_with_advisories(self):
+    _, detail = n.dependency_review_detail(
+      'idf', 'v6.0.4', 'v6.0.3', 'v6.1.0', [], {}
+    )
+    self.assertIn('No newer eligible patch', detail)
+    _, detail = n.dependency_review_detail(
+      'idf', 'v5.5.6', 'v5.5.6', 'v6.0.3', [{'id': 'GHSA-test'}], {}
+    )
+    self.assertLess(
+      detail.index('unreviewed public advisories'),
+      detail.index('Optional compatibility review'),
+    )
+
   def candidate(self, fingerprint):
     run_id = '20261028T120000Z-aaaaaaaa'
     n.atomic_json(

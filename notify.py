@@ -57,6 +57,95 @@ def failure_reason(report: dict) -> str:
   return 'A source request, test, build or local operation failed.'
 
 
+def dependency_review_detail(
+  name: str,
+  pinned: str,
+  candidate: str | None,
+  latest: str | None,
+  advisories: list[dict],
+  dependency: dict,
+) -> tuple[str, str]:
+  """Explain a review trigger without implying vulnerability or urgency."""
+  current_series = tuple(map(int, re.findall(r'\d+', pinned or '')[:2]))
+  latest_series = tuple(map(int, re.findall(r'\d+', latest or '')[:2]))
+  candidate_series = tuple(map(int, re.findall(r'\d+', candidate or '')[:2]))
+  newer_series = bool(
+    latest_series and current_series and latest_series > current_series
+  )
+  current_version = tuple(map(int, re.findall(r'\d+', pinned or '')[:3]))
+  candidate_version = tuple(map(int, re.findall(r'\d+', candidate or '')[:3]))
+  eligible_patch = bool(
+    candidate
+    and candidate_version > current_version
+    and candidate_series
+    and current_series
+    and candidate_series == current_series
+  )
+  device = (
+    'AirScape DFM ventilation monitor'
+    if name == 'idf'
+    else 'Office, Bedroom, Livingroom, Outside and Kid climate sensors'
+    if name == 'esphome'
+    else f'{name} device'
+  )
+  reasons = []
+  if advisories:
+    reasons.append(
+      f'{len(advisories)} unreviewed public advisories are listed; '
+      f'applicability to the {device} is unknown. Review applicability; '
+      'this notice does not establish that a device is affected.'
+    )
+  support_review = dependency.get('support_expired')
+  if support_review:
+    reasons.append(
+      f'Supported-version review required for configured baseline {pinned}. '
+      f'Review an appropriate supported version for the {device}.'
+    )
+  if newer_series:
+    reasons.append(
+      f'Optional compatibility review: newer series {latest} is available; '
+      f'configured baseline is {pinned}. The newer series is not '
+      'automatically accepted.'
+    )
+    if eligible_patch:
+      reasons.append(f'Eligible patch in the configured series: {candidate}.')
+    else:
+      reasons.append('No newer eligible patch in the configured series.')
+  if not reasons:
+    reasons.append(
+      f'Configured baseline: {pinned}. Eligible patch: {candidate}. '
+      f'Latest stable: {latest}. A change needs review before use.'
+    )
+  if eligible_patch:
+    reasons.append(
+      f'Patch release available for review: {candidate}. Tests and '
+      'production release gates still apply.'
+    )
+  if name == 'idf':
+    subject = (
+      'ESP-IDF security applicability review'
+      if advisories
+      else 'ESP-IDF supported-version review'
+      if support_review
+      else 'ESP-IDF platform software newer series available'
+      if newer_series
+      else 'ESP-IDF update review needed'
+    )
+  elif name == 'esphome':
+    subject = (
+      'ESPHome security applicability review'
+      if advisories
+      else 'ESPHome firmware supported-version review'
+      if support_review
+      else 'ESPHome newer series available'
+      if newer_series
+      else 'ESPHome firmware update review needed'
+    )
+  else:
+    subject = f'{name} update review needed'
+  return f'{device}: {subject}', '\n'.join(reasons)
+
+
 def collect_events(config: dict, now: float) -> dict:
   root = Path(config['state'])
   state = read_json(root / 'status.json')
@@ -77,14 +166,16 @@ def collect_events(config: dict, now: float) -> dict:
         else failure_reason(report)
       )
       events[f'failure:{mode}'] = event(
-        f'Firmware {mode} failed',
-        f'{reason}\nInspect {root}/latest-{mode}.json and runner.log.',
+        f'Updater for AirScape DFM and climate sensors: {mode} failed',
+        f'{reason}\nInspect {root}/latest-{mode}.json and runner.log. '
+        'This is an updater job failure; it does not show that a device is '
+        'broken.',
         reason,
       )
     limit = settings.get(f'{mode}_stale_seconds', maximum)
     if not job.get('success') or now - job['success'] > limit:
       events[f'stale:{mode}'] = event(
-        f'Firmware {mode} is overdue',
+        f'Updater for AirScape DFM and climate sensors: {mode} is overdue',
         f'No successful {mode} within {limit // 3600} hours. '
         'Check the schedule, host and source availability.',
         limit,
@@ -92,7 +183,7 @@ def collect_events(config: dict, now: float) -> dict:
     runtime_limit = 900 if mode == 'check' else 10 * 3600
     if job.get('running') and now - job.get('attempt', now) > runtime_limit:
       events[f'stalled:{mode}'] = event(
-        f'Firmware {mode} may be stalled',
+        f'Updater for AirScape DFM and climate sensors: {mode} may be stalled',
         'The recorded run exceeded its expected duration. Inspect the '
         'process and logs before stopping anything.',
         job.get('attempt'),
@@ -159,23 +250,16 @@ def collect_events(config: dict, now: float) -> dict:
         sorted(a['id'] for a in advisories),
         bool(review),
       ]
-      events[f'review:{name}'] = event(
-        f'{name}: update or security review needed',
-        f'Configured baseline: {pinned}. Eligible patch: {candidate}. '
-        f'Latest stable overall: {latest}.\n'
-        f'{len(advisories)} potentially relevant public advisories; '
-        'applicability needs review. Newer series are not automatically '
-        'accepted.\nEnabled production pilots handle approved patch updates '
-        'automatically after their release gates pass. Other changes require '
-        'review. Test artifacts cannot be flashed.',
-        identity,
+      review_title, review_detail = dependency_review_detail(
+        name, pinned, candidate, latest, advisories, dependency
       )
+      events[f'review:{name}'] = event(review_title, review_detail, identity)
     report = read_json(root / 'latest-check.json')
     vendor = report.get('vendor_index', {})
     digest = vendor.get('sha256')
     if digest:
       events['vendor-index'] = event(
-        'Espressif advisory index needs review',
+        'AirScape DFM and climate sensors: Espressif advisory index changed',
         f'{len(vendor.get("bulletins", []))} vendor bulletin links are '
         'tracked. A changed index requires device-specific review; it is '
         'not proof that your devices are affected.\n' + vendor.get('url', ''),
