@@ -679,21 +679,7 @@ class Devices:
     os.chown(environment, 1000, 1000)
     sdk = work / 'artifacts/sdk'
     sdk.mkdir(parents=True, exist_ok=True)
-    for filename in ['cJSON.c', 'cJSON.h']:
-      text = self._run(
-        [
-          'docker',
-          'run',
-          '--rm',
-          '--network',
-          'none',
-          '--entrypoint',
-          'cat',
-          image,
-          '/opt/esp/idf/components/json/cJSON/' + filename,
-        ]
-      )
-      (sdk / filename).write_text(text + '\n')
+    orchestrate.stage_dfm_cjson(work, sdk, image, self._run)
     for path in [work, *work.rglob('*')]:
       os.chown(path, 1000, 1000)
     # The generic candidate already passed tests and reproducibility gates.

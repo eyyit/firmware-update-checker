@@ -147,11 +147,16 @@ def run(
 
 
 def remove_build_network() -> None:
-  '''Remove the idle build bridge without disconnecting active workers.'''
+  """Remove the idle build bridge without disconnecting active workers."""
   networks = run(
     [
-      'docker', 'network', 'ls', '--filter', 'name=^firmware-build$',
-      '--format', '{{.Name}}',
+      'docker',
+      'network',
+      'ls',
+      '--filter',
+      'name=^firmware-build$',
+      '--format',
+      '{{.Name}}',
     ]
   ).splitlines()
   if 'firmware-build' in networks:
@@ -369,6 +374,53 @@ def vendor_index() -> dict:
   }
 
 
+def stage_dfm_cjson(source: Path, sdk: Path, image: str, runner) -> None:
+  """Stage pinned DFM cJSON or extract it from an older IDF image."""
+  vendor = source / 'components/json'
+  filenames = ('cJSON.c', 'cJSON.h', 'LICENSE')
+  paths = [vendor / filename for filename in filenames]
+  present = [path.exists() or path.is_symlink() for path in paths]
+  if any(present):
+    if not all(present) or any(
+      not path.is_file() or path.is_symlink() for path in paths
+    ):
+      raise ValueError('Incomplete DFM vendored cJSON source')
+    lock = json.loads((source / 'tools/build-env.json').read_text())
+    records = [
+      item
+      for item in lock.get('external_components', [])
+      if item.get('name') == 'cJSON' and item.get('path') == 'components/json'
+    ]
+    if len(records) != 1:
+      raise ValueError('Missing or ambiguous DFM cJSON hash record')
+    expected = records[0].get('sha256', {})
+    contents = [path.read_bytes() for path in paths]
+    if any(
+      hashlib.sha256(data).hexdigest() != expected.get(path.name)
+      for path, data in zip(paths, contents)
+    ):
+      raise ValueError('DFM vendored cJSON hash mismatch')
+    for path, data in zip(paths, contents):
+      (sdk / path.name).write_bytes(data)
+    return
+
+  for filename in filenames[:2]:
+    text = runner(
+      [
+        'docker',
+        'run',
+        '--rm',
+        '--network',
+        'none',
+        '--entrypoint',
+        'cat',
+        image,
+        '/opt/esp/idf/components/json/cJSON/' + filename,
+      ]
+    )
+    (sdk / filename).write_text(text + '\n')
+
+
 def build_profile(
   profile: dict, dependency: dict, config: dict, stage: Path
 ) -> dict:
@@ -395,22 +447,7 @@ def build_profile(
     atomic_json(lock, data)
     sdk = work / 'artifacts/sdk'
     sdk.mkdir(parents=True)
-    # Exact candidate cJSON is extracted by host, not a Docker socket in tests.
-    for filename in ('cJSON.c', 'cJSON.h'):
-      text = run(
-        [
-          'docker',
-          'run',
-          '--rm',
-          '--network',
-          'none',
-          '--entrypoint',
-          'cat',
-          digest,
-          '/opt/esp/idf/components/json/cJSON/' + filename,
-        ]
-      )
-      (sdk / filename).write_text(text + '\n')
+    stage_dfm_cjson(work, sdk, digest, run)
     for path in [*work.rglob('*')]:
       if path.is_file() or path.is_dir():
         os.chown(path, 1000, 1000)

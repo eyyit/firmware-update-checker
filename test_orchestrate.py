@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -7,6 +8,26 @@ import orchestrate as m
 
 
 class PolicyTests(unittest.TestCase):
+  @staticmethod
+  def vendor_lock(source):
+    tools = source / 'tools'
+    tools.mkdir(exist_ok=True)
+    hashes = {
+      name: hashlib.sha256(
+        (source / 'components/json' / name).read_bytes()
+      ).hexdigest()
+      for name in ('cJSON.c', 'cJSON.h', 'LICENSE')
+    }
+    (tools / 'build-env.json').write_text(
+      json.dumps(
+        {
+          'external_components': [
+            {'name': 'cJSON', 'path': 'components/json', 'sha256': hashes}
+          ]
+        }
+      )
+    )
+
   def setUp(self):
     self.vendor = patch.object(m, 'vendor_index', return_value={})
     self.vendor.start()
@@ -62,6 +83,134 @@ class PolicyTests(unittest.TestCase):
         any('docker.sock' in a or 'signing.key' in a for a in args)
       )
       self.assertIn('none', args)
+
+  def test_idf6_profile_does_not_extract_removed_sdk_json(self):
+    with tempfile.TemporaryDirectory() as directory:
+      stage = Path(directory)
+
+      def snapshot(source, work):
+        (work / 'tools').mkdir(parents=True)
+        (work / 'tools/build-env.json').write_text('{}')
+        vendor = work / 'components/json'
+        vendor.mkdir(parents=True)
+        for name in ('cJSON.c', 'cJSON.h', 'LICENSE'):
+          (vendor / name).write_text('accepted vendored input')
+        self.vendor_lock(work)
+        for build in ('build_a', 'build_b'):
+          for name in (
+            'airscape_dfm.bin',
+            'bootloader/bootloader.bin',
+            'partition_table/partition-table.bin',
+          ):
+            path = work / build / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'matching simulated build output')
+        return 'a' * 40
+
+      with (
+        patch.object(m, 'snapshot', side_effect=snapshot),
+        patch.object(m, 'docker'),
+        patch.object(m.os, 'chown'),
+        patch.object(
+          m, 'run', return_value='unexpected SDK input'
+        ) as extraction,
+      ):
+        result = m.build_profile(
+          {'id': 'dfm', 'source': 'source', 'framework': 'esp-idf'},
+          {'candidate': 'v6.0.3', 'resolved_image': 'idf@sha256:test'},
+          {'test_image': 'tests'},
+          stage,
+        )
+      extraction.assert_not_called()
+      self.assertFalse(result['deployable'])
+      self.assertEqual(result['candidate_version'], 'v6.0.3')
+
+  def test_dfm_cjson_uses_vendored_files_without_docker(self):
+    with tempfile.TemporaryDirectory() as directory:
+      root = Path(directory)
+      source = root / 'source'
+      vendor = source / 'components/json'
+      sdk = source / 'artifacts/sdk'
+      vendor.mkdir(parents=True)
+      sdk.mkdir(parents=True)
+      expected = {
+        'cJSON.c': b'accepted source\n',
+        'cJSON.h': b'accepted header\n',
+        'LICENSE': b'accepted license\n',
+      }
+      for filename, content in expected.items():
+        (vendor / filename).write_bytes(content)
+      self.vendor_lock(source)
+
+      with patch.object(m, 'run') as run:
+        m.stage_dfm_cjson(source, sdk, 'idf@sha256:test', run)
+
+      run.assert_not_called()
+      self.assertEqual(
+        {name: (sdk / name).read_bytes() for name in expected}, expected
+      )
+      for name, content in expected.items():
+        with self.subTest(tampered=name):
+          (vendor / name).write_bytes(b'substituted input')
+          with patch.object(m, 'run') as run:
+            with self.assertRaisesRegex(ValueError, 'hash'):
+              m.stage_dfm_cjson(source, sdk, 'idf@sha256:test', run)
+          run.assert_not_called()
+          self.assertEqual(
+            {key: (sdk / key).read_bytes() for key in expected}, expected
+          )
+          (vendor / name).write_bytes(content)
+      lock = source / 'tools/build-env.json'
+      record = json.loads(lock.read_text())['external_components'][0]
+      for records in ([], [record, record], [{**record, 'sha256': {}}]):
+        with self.subTest(records=records):
+          lock.write_text(json.dumps({'external_components': records}))
+          with patch.object(m, 'run') as run:
+            with self.assertRaisesRegex(ValueError, 'hash'):
+              m.stage_dfm_cjson(source, sdk, 'idf@sha256:test', run)
+          run.assert_not_called()
+          self.assertEqual(
+            {key: (sdk / key).read_bytes() for key in expected}, expected
+          )
+
+  def test_dfm_cjson_legacy_fallback_reads_exact_sdk_paths(self):
+    with tempfile.TemporaryDirectory() as directory:
+      root = Path(directory)
+      source = root / 'source'
+      sdk = source / 'artifacts/sdk'
+      sdk.mkdir(parents=True)
+      image = 'idf@sha256:test'
+      with patch.object(m, 'run', side_effect=['source', 'header']) as run:
+        m.stage_dfm_cjson(source, sdk, image, run)
+
+      paths = [call.args[0][-1] for call in run.call_args_list]
+      self.assertEqual(
+        paths,
+        [
+          '/opt/esp/idf/components/json/cJSON/cJSON.c',
+          '/opt/esp/idf/components/json/cJSON/cJSON.h',
+        ],
+      )
+      self.assertEqual((sdk / 'cJSON.c').read_text(), 'source\n')
+      self.assertEqual((sdk / 'cJSON.h').read_text(), 'header\n')
+
+  def test_dfm_cjson_rejects_partial_vendor_set_without_fallback(self):
+    with tempfile.TemporaryDirectory() as directory:
+      root = Path(directory)
+      source = root / 'source'
+      vendor = source / 'components/json'
+      sdk = source / 'artifacts/sdk'
+      vendor.mkdir(parents=True)
+      sdk.mkdir(parents=True)
+      (vendor / 'cJSON.c').write_text('accepted source')
+      (vendor / 'cJSON.h').write_text('accepted header')
+
+      with patch.object(m, 'run') as run:
+        with self.assertRaisesRegex(ValueError, 'Incomplete'):
+          m.stage_dfm_cjson(source, sdk, 'idf@sha256:test', run)
+
+      run.assert_not_called()
+      self.assertEqual(list(sdk.iterdir()), [])
 
   def test_failed_build_preserves_last_success_and_no_candidate(self):
     with tempfile.TemporaryDirectory() as directory:
@@ -210,9 +359,13 @@ class PolicyTests(unittest.TestCase):
         m.vendor_index()
 
   def test_build_network_cleanup_removes_idle_bridge(self):
-    with patch.object(m, 'run', side_effect=['firmware-build\n', 'firmware-build']) as run:
+    with patch.object(
+      m, 'run', side_effect=['firmware-build\n', 'firmware-build']
+    ) as run:
       m.remove_build_network()
-    self.assertEqual(run.call_args.args[0], ['docker', 'network', 'rm', 'firmware-build'])
+    self.assertEqual(
+      run.call_args.args[0], ['docker', 'network', 'rm', 'firmware-build']
+    )
 
   def test_build_network_cleanup_skips_absent_bridge(self):
     with patch.object(m, 'run', return_value='') as run:
@@ -220,20 +373,34 @@ class PolicyTests(unittest.TestCase):
     run.assert_called_once()
 
   def test_build_network_cleanup_reports_attached_container(self):
-    with patch.object(m, 'run', side_effect=['firmware-build', RuntimeError('active endpoint')]) as run:
+    with patch.object(
+      m, 'run', side_effect=['firmware-build', RuntimeError('active endpoint')]
+    ) as run:
       with self.assertRaisesRegex(RuntimeError, 'active endpoint'):
         m.remove_build_network()
-    self.assertEqual(run.call_args.args[0], ['docker', 'network', 'rm', 'firmware-build'])
+    self.assertEqual(
+      run.call_args.args[0], ['docker', 'network', 'rm', 'firmware-build']
+    )
 
   def test_build_cleanup_failure_marks_successful_run_failed(self):
     with tempfile.TemporaryDirectory() as directory:
       root = Path(directory)
       config = {
-        'state': str(root), 'metrics': str(root / 'metrics.prom'),
-        'minimum_free_bytes': 0, 'dependencies': {}, 'profiles': [],
-        'test_image': 'sha256:test', 'isolate_online_builds': True,
+        'state': str(root),
+        'metrics': str(root / 'metrics.prom'),
+        'minimum_free_bytes': 0,
+        'dependencies': {},
+        'profiles': [],
+        'test_image': 'sha256:test',
+        'isolate_online_builds': True,
       }
-      with patch.object(m, 'discover', return_value={}), patch.object(m, 'git', return_value='a' * 40), patch.object(m, 'remove_build_network', side_effect=RuntimeError('active worker')) as cleanup:
+      with (
+        patch.object(m, 'discover', return_value={}),
+        patch.object(m, 'git', return_value='a' * 40),
+        patch.object(
+          m, 'remove_build_network', side_effect=RuntimeError('active worker')
+        ) as cleanup,
+      ):
         result = m.execute(config, 'build')
       cleanup.assert_called_once()
       self.assertEqual(result['state'], 'FAILED')
@@ -247,11 +414,23 @@ class PolicyTests(unittest.TestCase):
     with tempfile.TemporaryDirectory() as directory:
       root = Path(directory)
       config = {
-        'state': str(root), 'metrics': str(root / 'metrics.prom'),
-        'minimum_free_bytes': 0, 'dependencies': {}, 'profiles': [],
-        'test_image': 'sha256:test', 'isolate_online_builds': True,
+        'state': str(root),
+        'metrics': str(root / 'metrics.prom'),
+        'minimum_free_bytes': 0,
+        'dependencies': {},
+        'profiles': [],
+        'test_image': 'sha256:test',
+        'isolate_online_builds': True,
       }
-      with patch.object(m, 'discover', side_effect=RuntimeError('build stage failed')), patch.object(m, 'git', return_value='a' * 40), patch.object(m, 'remove_build_network', side_effect=RuntimeError('active worker')):
+      with (
+        patch.object(
+          m, 'discover', side_effect=RuntimeError('build stage failed')
+        ),
+        patch.object(m, 'git', return_value='a' * 40),
+        patch.object(
+          m, 'remove_build_network', side_effect=RuntimeError('active worker')
+        ),
+      ):
         result = m.execute(config, 'build')
       self.assertEqual(result['state'], 'FAILED')
       self.assertIn('build stage failed', result['error'])
@@ -261,11 +440,19 @@ class PolicyTests(unittest.TestCase):
     with tempfile.TemporaryDirectory() as directory:
       root = Path(directory)
       config = {
-        'state': str(root), 'metrics': str(root / 'metrics.prom'),
-        'minimum_free_bytes': 0, 'dependencies': {}, 'profiles': [],
-        'test_image': 'sha256:test', 'isolate_online_builds': True,
+        'state': str(root),
+        'metrics': str(root / 'metrics.prom'),
+        'minimum_free_bytes': 0,
+        'dependencies': {},
+        'profiles': [],
+        'test_image': 'sha256:test',
+        'isolate_online_builds': True,
       }
-      with patch.object(m, 'discover', return_value={}), patch.object(m, 'git', return_value='a' * 40), patch.object(m, 'remove_build_network') as cleanup:
+      with (
+        patch.object(m, 'discover', return_value={}),
+        patch.object(m, 'git', return_value='a' * 40),
+        patch.object(m, 'remove_build_network') as cleanup,
+      ):
         result = m.execute(config, 'check')
       cleanup.assert_not_called()
       self.assertEqual(result['state'], 'CHECKED_PARTIAL_COVERAGE')
