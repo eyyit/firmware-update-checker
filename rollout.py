@@ -208,13 +208,15 @@ class Runner:
       self.state['last_mail_submission'] = self.clock()
       self.save()
 
-  def observe(self, name: str, manifest: dict, seconds: int) -> dict:
+  def observe(self, name: str, manifest: dict, seconds: int, *, min_polls: int = 3) -> dict:
     """Require fresh samples, expected firmware, scraping and steady uptime."""
     connect_by = self.clock() + self.settings.get('reconnect_seconds', 300)
     complete_by = connect_by + seconds
     started = None
     previous = None
     failures = 0
+    success_count = 0
+    required_polls = max(1, min_polls) if seconds > 0 else 1
     last_error = 'Device has not returned fresh readings'
     while True:
       try:
@@ -224,11 +226,12 @@ class Runner:
           raise GateError('Device restarted during acceptance observation')
         previous = uptime
         failures = 0
+        success_count += 1
         if started is None:
           started = self.clock()
         self.state['active']['last_health'] = health
         self.state['active']['healthy_since'] = started
-        if self.clock() - started >= seconds:
+        if success_count >= required_polls and self.clock() - started >= seconds:
           return health
       except (OSError, ValueError, RuntimeError) as exc:
         if isinstance(exc, GateError):
