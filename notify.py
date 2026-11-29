@@ -8,6 +8,7 @@ from email.utils import formatdate, make_msgid
 import fcntl
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -24,9 +25,25 @@ def read_json(path: Path, default: dict | None = None) -> dict:
 
 def atomic_json(path: Path, data: dict) -> None:
   temporary = path.with_suffix('.tmp')
-  temporary.write_text(json.dumps(data, indent=2) + '\n')
-  temporary.chmod(0o600)
+  payload = json.dumps(data, indent=2) + '\n'
+  fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+  try:
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+      fd = -1
+      handle.write(payload)
+      handle.flush()
+      os.fsync(handle.fileno())
+  except BaseException:
+    if fd >= 0:
+      os.close(fd)
+    raise
   temporary.replace(path)
+  dir_fd = os.open(path.parent, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+  try:
+    os.fsync(dir_fd)
+  finally:
+    os.close(dir_fd)
 
 
 def event(title: str, detail: str, identity: object) -> dict:
@@ -380,23 +397,36 @@ def notify(
             key,
           )
         )
-    if outgoing:
+    outbox = list(ledger.get('outbox', []))
+    outbox_keys = {(e.get('fingerprint'), e.get('title')) for e in outbox}
+    for item in outgoing:
+      sig = (item.get('fingerprint'), item.get('title'))
+      if sig not in outbox_keys:
+        outbox.append(item)
+        outbox_keys.add(sig)
+
+    # Persist durable outbox and updated active/seen state BEFORE attempting SMTP/sendmail
+    # so failed deliveries are retried even if the underlying condition later recovers.
+    ledger['active'] = {k: v['fingerprint'] for k, v in active.items()}
+    seen.update(ledger['active'])
+    ledger['seen'] = seen
+    ledger['outbox'] = outbox
+    atomic_json(ledger_path, ledger)
+
+    if outbox:
       try:
-        message_id = send_email(settings, outgoing)
+        message_id = send_email(settings, outbox)
       except (OSError, ValueError, subprocess.SubprocessError):
         ledger['last_delivery_ok'] = False
         atomic_json(ledger_path, ledger)
         raise
-      ledger.update(last_delivery_ok=True, last_sent=time.time())
+      ledger.update(last_delivery_ok=True, last_sent=time.time(), outbox=[])
+      atomic_json(ledger_path, ledger)
     else:
       message_id = None
-    ledger['active'] = {k: v['fingerprint'] for k, v in active.items()}
-    seen.update(ledger['active'])
-    ledger['seen'] = seen
-    atomic_json(ledger_path, ledger)
     return {
-      'state': 'SUBMITTED' if outgoing else 'UNCHANGED',
-      'event_count': len(outgoing),
+      'state': 'SUBMITTED' if outbox else 'UNCHANGED',
+      'event_count': len(outbox),
       'message_id': message_id,
     }
 

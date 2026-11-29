@@ -106,6 +106,23 @@ def fetch(url: str) -> list | dict:
   )
 
 
+def fetch_pages(base: str, endpoint: str) -> list[dict]:
+  """Reject malformed or incomplete feeds instead of reporting coverage."""
+  records = []
+  for page in range(1, 21):
+    batch = fetch(base + f'/{endpoint}?per_page=100&page={page}')
+    if (
+      not isinstance(batch, list)
+      or len(batch) > 100
+      or any(not isinstance(item, dict) for item in batch)
+    ):
+      raise ValueError('Invalid paginated API response')
+    records.extend(batch)
+    if len(batch) < 100:
+      return records
+  raise ValueError('API pagination exceeds supported limit')
+
+
 def atomic_json(path: Path, value: object) -> None:
   path.parent.mkdir(parents=True, exist_ok=True)
   temporary = path.with_suffix(path.suffix + '.tmp')
@@ -177,8 +194,12 @@ def git(repo: str, *args: str) -> str:
   )
 
 
-def snapshot(repo: str, target: Path) -> str:
+def snapshot(
+  repo: str, target: Path, *, expected_revision: str | None = None
+) -> str:
   revision = git(repo, 'rev-parse', 'HEAD')
+  if expected_revision is not None and revision != expected_revision:
+    raise ValueError('Source revision changed after candidate approval')
   if git(repo, 'status', '--porcelain', '--untracked-files=no'):
     raise ValueError(f'Tracked source changes require a commit: {repo}')
   target.mkdir(parents=True)
@@ -293,7 +314,7 @@ def discover(config: dict) -> dict:
     }
     try:
       base = 'https://api.github.com/repos/' + dependency['repository']
-      releases = fetch(base + '/releases?per_page=100')
+      releases = fetch_pages(base, 'releases')
       record['candidate'] = select_patch(dependency['version'], releases)
       stable = [
         r['tag_name']
@@ -303,14 +324,7 @@ def discover(config: dict) -> dict:
         and re.fullmatch(r'v?\d+\.\d+\.\d+', r.get('tag_name', ''))
       ]
       record['latest_stable'] = max(stable, key=version) if stable else None
-      advisories = []
-      for page in range(1, 21):
-        batch = fetch(base + f'/security-advisories?per_page=100&page={page}')
-        advisories.extend(batch)
-        if len(batch) < 100:
-          break
-      else:
-        raise ValueError('Advisory pagination exceeds supported limit')
+      advisories = fetch_pages(base, 'security-advisories')
       record['advisories'] = []
       for advisory in advisories:
         checks = [

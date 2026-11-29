@@ -289,6 +289,56 @@ class NotificationTests(unittest.TestCase):
     self.assertEqual(result.returncode, 7)
     self.assertIn('--mode check --exit-code 7', trace.read_text())
 
+  def test_durable_outbox_retains_failed_event_after_recovery_and_deduplicates(self):
+    self.state['build']['ok'] = False
+    self.save()
+    with patch.object(n, 'send_email', side_effect=OSError('offline')):
+      with self.assertRaises(OSError):
+        n.notify(self.config)
+      # Second failure with same condition must not duplicate outbox entry
+      with self.assertRaises(OSError):
+        n.notify(self.config)
+    ledger = n.read_json(self.root / 'notifications.json')
+    self.assertFalse(ledger['last_delivery_ok'])
+    self.assertEqual(len(ledger['outbox']), 1)
+
+    # Underlying condition recovers before mail delivery succeeds: both queued failure
+    # and recovery event must be delivered on next run, then outbox cleared.
+    self.state['build']['ok'] = True
+    self.save()
+    with patch.object(n, 'send_email', return_value='id') as send:
+      res = n.notify(self.config)
+      self.assertEqual(res['state'], 'SUBMITTED')
+      self.assertEqual(res['event_count'], 2)
+      titles = [e['title'] for e in send.call_args.args[1]]
+      self.assertTrue(any('recovered' in t for t in titles))
+    ledger_after = n.read_json(self.root / 'notifications.json')
+    self.assertTrue(ledger_after['last_delivery_ok'])
+    self.assertEqual(ledger_after['outbox'], [])
+
+  def test_scheduled_wrapper_returns_75_when_notify_fails_after_zero_job_exit(self):
+    source = Path(__file__).with_name('run-scheduled.sh')
+    wrapper = self.root / 'run-scheduled.sh'
+    shutil.copy2(source, wrapper)
+    fake = self.root / 'python3'
+    fake.write_text(
+      '#!/bin/sh\n'
+      'case "$*" in *notify.py*) exit 1;; esac\n'
+      'exit 0\n'
+    )
+    fake.chmod(0o755)
+    result = subprocess.run(
+      ['sh', str(wrapper), 'check'],
+      capture_output=True,
+      text=True,
+      env={
+        **os.environ,
+        'PATH': str(self.root) + ':/usr/bin:/bin',
+      },
+    )
+    self.assertEqual(result.returncode, 75)
+    self.assertIn('outbox', result.stderr)
+
   def test_vendor_changes_are_not_repeated(self):
     report = {
       'vendor_index': {

@@ -146,6 +146,26 @@ def _prometheus_up(setting: dict[str, Any]) -> bool:
     return False
 
 
+def _signing_command(setting: dict[str, Any], release_dir: Path) -> list[str]:
+  """Capture trusted, stdlib-only host tooling before any worker runs."""
+  tool = Path(setting['firmware_tool'])
+  resolved = tool.resolve(strict=True)
+  if (
+    not tool.is_absolute()
+    or tool != resolved
+    or resolved.is_relative_to(release_dir.resolve())
+    or not tool.is_file()
+    or tool.stat().st_uid not in (0, os.geteuid())
+    or any(path.stat().st_mode & 0o022 for path in (tool, *tool.parents))
+  ):
+    raise DeviceError('Signing tool must be protected host-only code')
+  code = tool.read_text()
+  compile(code, str(tool), 'exec')
+  # -I excludes the working directory, PYTHONPATH and user site packages.
+  # Captured code cannot be replaced by a worker between sign and verify.
+  return ['/usr/bin/python3', '-I', '-c', code]
+
+
 class Devices:
   """Operate the explicitly configured Office and DFM production devices."""
 
@@ -501,7 +521,7 @@ class Devices:
     work = release_dir / f'{name}-{marker[:12]}'
     if work.exists():
       raise DeviceError('Office candidate workspace already exists')
-    orchestrate.snapshot(source, work)
+    orchestrate.snapshot(source, work, expected_revision=commit)
     secrets = Path(setting['secrets_file'])
     provenance = Path(setting['provenance_file'])
     if not secrets.is_file() or secrets.is_symlink():
@@ -663,8 +683,9 @@ class Devices:
     os.chmod(release_dir, 0o700)
     if orchestrate.git(source, 'rev-parse', 'HEAD') != commit:
       raise DeviceError('DFM production source commit differs from candidate')
+    signer = _signing_command(setting, release_dir)
     work = release_dir / 'dfm-source'
-    orchestrate.snapshot(source, work)
+    orchestrate.snapshot(source, work, expected_revision=commit)
     private_header = Path(source) / 'main/deployment.local.h'
     if not private_header.is_file() or private_header.is_symlink():
       raise DeviceError('Private DFM installation header unavailable')
@@ -724,11 +745,9 @@ class Devices:
       ).read_bytes():
         raise DeviceError('Private DFM production builds are not reproducible')
     local = release_dir / 'dfm-production.dfmota'
-    tool = str(work / 'tools/firmware.py')
     orchestrate.run(
       [
-        'python3',
-        tool,
+        *signer,
         'release',
         '--image',
         str(work / 'build_a/airscape_dfm.bin'),
@@ -744,8 +763,7 @@ class Devices:
     release_json = json.loads(
       self._run(
         [
-          'python3',
-          tool,
+          *signer,
           'verify',
           '--package',
           str(local),

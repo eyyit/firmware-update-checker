@@ -9,7 +9,10 @@ notify_on_exit() {
   result=$?
   trap - 0
   if ! python3 -B "$script_dir/notify.py" --mode "$mode" --exit-code "$result"; then
-    echo 'Firmware email submission failed; pending notifications will retry at the next scheduled run.' >&2
+    echo 'Firmware email submission failed; pending notifications remain queued in outbox for retry.' >&2
+    if [ "$result" -eq 0 ]; then
+      result=75
+    fi
   fi
   exit "$result"
 }

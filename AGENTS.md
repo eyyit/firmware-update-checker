@@ -1,5 +1,25 @@
 # Firmware maintenance runner
 
+Automated firmware update policy, grouped canary rollout, and durable notification runner for the climate (ESPHome) and Airscape DFM fleets.
+
+## Validation Gate
+- Run all offline unit tests and shell syntax checks:
+  ```sh
+  make check
+  ```
+- Note: `release_devices.py` and `orchestrate.py` are absent in this checkout snapshot; `make check` runs all available suites (`test_email_formatting.py`, `test_notify.py`, `test_rollout.py`, `test_weekly.py`) plus `bash -n` on `run-weekly.sh`, `run-scheduled.sh`, and `ensure-network.sh`, and automatically includes `test_release_devices.py` / `test_orchestrate.py` when those source modules are present.
+- Tests must stay offline, non-root, and never touch live devices, Docker sockets, signing keys, or production mail.
+
+## Repository Layout
+- `rollout.py` — grouped canary/follower rollout policy, quarantine, and rollback state machine.
+- `notify.py` — durable notification outbox, deduplication, and atomic JSON persistence (`fsync` temp + parent dir).
+- `email_formatting.py`, `email_previews.py` — HTML/plain email formatting and preview helpers.
+- `run-weekly.sh`, `run-scheduled.sh`, `ensure-network.sh` — host-side scheduled entrypoints and network preflight.
+- `test_rollout.py`, `test_notify.py`, `test_email_formatting.py`, `test_weekly.py`, `test_release_devices.py` — offline regression suites.
+- `ruff.toml`, `Dockerfile.tests`, `config.example.json`, `cron.example`, `logrotate.example` — lint/test configuration and deployment examples.
+- `PRODUCTION-ROLLOUT.md`, `RELEASE-REVIEW.md`, `PUBLICATION.md`, `README.md` — operational runbooks and policy docs (note: `README.md` still contains legacy one-time fleet language superseded by the grouped canary policy below).
+
+## Style & Policy Invariants
 Use two-space Python indentation, single quotes, and an 80-column limit.
 `ruff.toml` records these preferences. Run policy tests and formatting/lint checks.
 
