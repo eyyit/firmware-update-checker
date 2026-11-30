@@ -152,7 +152,15 @@ def select_candidate(
 class Runner:
   """Persist intent before every device write and recover interrupted runs."""
 
-  def __init__(self, config: dict, devices: object, *, clock=None, sleep=None):
+  def __init__(
+    self,
+    config: dict,
+    devices: object,
+    *,
+    clock=None,
+    monotonic=None,
+    sleep=None,
+  ):
     self.config = config
     self.settings = config['rollout']
     self.root = Path(config['state']) / 'production'
@@ -169,6 +177,7 @@ class Runner:
     )
     self.devices = devices
     self.clock = clock or time.time
+    self.monotonic = monotonic or clock or time.monotonic
     self.sleep = sleep or time.sleep
 
   def save(self) -> None:
@@ -210,9 +219,11 @@ class Runner:
 
   def observe(self, name: str, manifest: dict, seconds: int, *, min_polls: int = 3) -> dict:
     """Require fresh samples, expected firmware, scraping and steady uptime."""
-    connect_by = self.clock() + self.settings.get('reconnect_seconds', 300)
+    now = self.monotonic
+    connect_by = now() + self.settings.get('reconnect_seconds', 300)
     complete_by = connect_by + seconds
     started = None
+    first_uptime = None
     previous = None
     failures = 0
     success_count = 0
@@ -224,14 +235,19 @@ class Runner:
         uptime = health['uptime']
         if previous is not None and uptime < previous - 1:
           raise GateError('Device restarted during acceptance observation')
+        if first_uptime is None:
+          first_uptime = uptime
         previous = uptime
         failures = 0
         success_count += 1
         if started is None:
-          started = self.clock()
+          started = now()
         self.state['active']['last_health'] = health
-        self.state['active']['healthy_since'] = started
-        if success_count >= required_polls and self.clock() - started >= seconds:
+        self.state['active']['healthy_since'] = self.clock()
+        if success_count >= required_polls and now() - started >= seconds:
+          minimum_advance = max(1, seconds - 2 * self.settings.get('poll_seconds', 10))
+          if seconds > 0 and uptime - first_uptime < minimum_advance:
+            raise GateError('Uptime did not advance through acceptance')
           return health
       except (OSError, ValueError, RuntimeError) as exc:
         if isinstance(exc, GateError):
@@ -246,12 +262,12 @@ class Runner:
           ) from None
         # A single failed HTTP request is retried. Three consecutive failed
         # polls fail acceptance; monotonic uptime still detects a reboot.
-      if self.clock() >= complete_by:
+      if now() >= complete_by:
         raise GateError(
           'Continuous healthy observation exceeded '
           f'{self.settings.get("reconnect_seconds", 300) + seconds} s limit'
         )
-      if started is None and self.clock() >= connect_by:
+      if started is None and now() >= connect_by:
         raise GateError(
           'No verified fresh readings within 300 s; actual unavailable '
           f'({last_error})'
@@ -431,6 +447,11 @@ class Runner:
       return {'state': 'IDLE'}
     if not self.settings.get('enabled'):
       return {'state': 'DISABLED'}
+    if not self.config.get('notifications', {}).get('enabled'):
+      return {
+        'state': 'BLOCKED',
+        'reason': 'Deployment requires enabled outcome notifications',
+      }
     configured_groups = self.settings.get('groups')
     if configured_groups and not fleet_once:
       if group and group not in configured_groups:

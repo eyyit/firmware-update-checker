@@ -124,10 +124,10 @@ def fetch_pages(base: str, endpoint: str) -> list[dict]:
 
 
 def atomic_json(path: Path, value: object) -> None:
+  from notify import atomic_json as durable_json
+
   path.parent.mkdir(parents=True, exist_ok=True)
-  temporary = path.with_suffix(path.suffix + '.tmp')
-  temporary.write_text(json.dumps(value, indent=2) + '\n')
-  os.replace(temporary, path)
+  durable_json(path, value)
 
 
 def run(
@@ -326,9 +326,13 @@ def discover(config: dict) -> dict:
       record['latest_stable'] = max(stable, key=version) if stable else None
       advisories = fetch_pages(base, 'security-advisories')
       record['advisories'] = []
+      targets = [dependency['version']]
+      if record['candidate'] and record['candidate'] not in targets:
+        targets.append(record['candidate'])
       for advisory in advisories:
         checks = [
-          affected(dependency['version'], v.get('vulnerable_version_range', ''))
+          affected(target, v.get('vulnerable_version_range', ''))
+          for target in targets
           for v in advisory.get('vulnerabilities', [])
         ]
         if not checks or any(x is not False for x in checks):

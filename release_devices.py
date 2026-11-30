@@ -103,6 +103,8 @@ def metric_labels(text: str, metric: str) -> list[dict[str, str]]:
 
 
 def _read_url(url: str, timeout: float = 4.0) -> str:
+  from http.client import HTTPException
+
   parts = urlsplit(url)
   if parts.scheme not in ('http', 'https') or not parts.hostname:
     raise DeviceError('Invalid configured health endpoint')
@@ -111,7 +113,7 @@ def _read_url(url: str, timeout: float = 4.0) -> str:
       if response.status != 200 or response.geturl() != url:
         raise DeviceError('Configured health endpoint returned an error')
       return response.read(2 * 1024 * 1024).decode('utf-8', 'replace')
-  except (OSError, URLError, TimeoutError):
+  except (OSError, URLError, TimeoutError, HTTPException):
     raise DeviceError('Configured health endpoint is unavailable') from None
 
 
@@ -904,6 +906,10 @@ class Devices:
     if not current.get('healthy'):
       raise DeviceError(f'{name} sensor readings are stale or unhealthy')
     expected = manifest.get('build_id')
+    if not expected and not (
+      name == 'office' and manifest.get('legacy_pre_marker_baseline') is True
+    ):
+      raise DeviceError(f'{name} release runtime identity is required')
     if expected and current.get('build_identity') != expected:
       raise DeviceError(
         f'{name} running firmware identity does not match release'

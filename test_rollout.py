@@ -676,6 +676,44 @@ class RolloutTests(unittest.TestCase):
       result, {'state': 'STOPPED_AFTER_FAILURE', 'device': 'livingroom'}
     )
 
+  def test_frozen_uptime_cannot_pass_acceptance(self):
+    self.runner.state['active'] = {'device': 'office'}
+    self.devices.health = lambda name, manifest: {'uptime': 100, 'healthy': True}
+    with self.assertRaises(GateError) as ctx:
+      self.runner.observe('office', {'build_id': 'b1'}, seconds=60, min_polls=3)
+    self.assertIn('Uptime did not advance', str(ctx.exception))
+
+  def test_canary_duration_ignores_wall_clock_steps(self):
+    wall = [1000.0]
+    mono = [100.0]
+    polls = [0]
+    def sleep_fn(dt):
+      mono[0] += dt
+      wall[0] += dt
+      # Simulate +1000s NTP wall-clock jump on poll 2
+      if polls[0] == 2:
+        wall[0] += 1000.0
+    runner = Runner(
+      self.config,
+      self.devices,
+      clock=lambda: wall[0],
+      monotonic=lambda: mono[0],
+      sleep=sleep_fn,
+    )
+    runner.state['active'] = {'device': 'office'}
+    def advancing_health(name, manifest):
+      polls[0] += 1
+      return {'uptime': 50 + int(mono[0] - 100.0), 'healthy': True}
+    self.devices.health = advancing_health
+    runner.observe('office', {'build_id': 'b1'}, seconds=60, min_polls=3)
+    self.assertGreaterEqual(mono[0] - 100.0, 60)
+
+  def test_disabled_notifications_block_before_prepare_or_upload(self):
+    self.config['notifications']['enabled'] = False
+    result = self.runner.run()
+    self.assertEqual(result['state'], 'BLOCKED')
+    self.assertEqual(self.devices.uploads, [])
+
 
 if __name__ == '__main__':
   unittest.main()
