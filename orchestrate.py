@@ -440,6 +440,29 @@ def stage_dfm_cjson(source: Path, sdk: Path, image: str, runner) -> None:
     (sdk / filename).write_text(text + '\n')
 
 
+def stage_esphome_config(selected: Path, work: Path) -> Path:
+  """Stage selected profile at work/sensor-office.yaml with rebased local !includes."""
+  target = work / 'sensor-office.yaml'
+  if selected.resolve() == target.resolve():
+    return target
+  text = selected.read_text()
+  work_root = work.resolve()
+
+  def _rebase(match: re.Match[str]) -> str:
+    raw_inc = match.group(2).strip()
+    if not raw_inc or raw_inc.startswith('/') or '://' in raw_inc:
+      return match.group(0)
+    resolved_inc = (selected.parent / raw_inc).resolve()
+    if not resolved_inc.is_relative_to(work_root):
+      raise ValueError('ESPHome profile include escapes workspace')
+    return f'{match.group(1)}{resolved_inc.relative_to(work_root).as_posix()}'
+
+  rebased = re.sub(r'(!include\s+)([^\s#]+)', _rebase, text)
+  target.write_text(rebased)
+  os.chown(target, 1000, 1000)
+  return target
+
+
 def build_profile(
   profile: dict, dependency: dict, config: dict, stage: Path
 ) -> dict:
@@ -501,17 +524,14 @@ def build_profile(
     record['candidate_lock'] = data
   elif profile['framework'] == 'esphome':
     # Fake credentials. These images must never be deployed.
-    fake_secrets = (
+    (work / 'secrets.yaml').write_text(
       'wifi_ssid: "firmware-test-isolated"\n'
       'wifi_password: "test-only-not-production"\n'
       'ota_password: "' + 'abcd0123456789ef' * 4 + '"\n'
     )
-    (work / 'secrets.yaml').write_text(fake_secrets)
     os.chown(work / 'secrets.yaml', 1000, 1000)
     selected = work / profile['configuration']
-    if selected.parent != work:
-      (selected.parent / 'secrets.yaml').write_text(fake_secrets)
-      os.chown(selected.parent / 'secrets.yaml', 1000, 1000)
+    stage_esphome_config(selected, work)
     docker(digest, work, ['sh', 'tests/run-fault-tests.sh'], log, cwd='/config')
     docker(
       config['test_image'],
@@ -526,19 +546,14 @@ def build_profile(
       / profile['id']
       / hashlib.sha256(digest.encode()).hexdigest()[:16]
     )
-    rel_parent = selected.relative_to(work).parent.as_posix()
-    cache_mount = (
-      f'/config/{rel_parent}/.esphome' if rel_parent != '.' else '/config/.esphome'
-    )
     docker(
       digest,
       work,
-      ['esphome', 'compile', profile['configuration']],
+      ['esphome', 'compile', 'sensor-office.yaml'],
       log,
       cwd='/config',
       online=True,
       cache=cache,
-      cache_mount=cache_mount,
     )
     # Reuse downloads, never a previous linked application.
     found = list(cache.glob('build/*/.pioenvs/*/firmware.bin'))

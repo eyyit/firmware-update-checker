@@ -546,7 +546,7 @@ class PublicSourceTests(unittest.TestCase):
     self.assertEqual(request.get_header('Accept'), 'text/html')
     self.assertIn('firmware-update-checker', request.get_header('User-agent'))
 
-  def test_esphome_subdirectory_profile_compiles_in_place_without_clobbering_office(self):
+  def test_esphome_subdirectory_profile_rebases_package_includes_at_root(self):
     import hashlib
     with tempfile.TemporaryDirectory() as directory:
       root = Path(directory)
@@ -562,13 +562,13 @@ class PublicSourceTests(unittest.TestCase):
         (work / 'packages').mkdir(parents=True)
         (work / 'profiles').mkdir(parents=True)
         (work / 'packages' / 'environment-common.yaml').write_text('sensor:\n  - platform: wifi_signal\n')
-        (work / 'sensor-office.yaml').write_text('packages:\n  env: !include packages/environment-common.yaml\n')
-        (work / 'profiles' / 'bedroom.yaml').write_text('packages:\n  env: !include ../packages/environment-common.yaml\n')
+        (work / 'sensor-office.yaml').write_text('packages:\n  env: !include packages/environment-common.yaml\nesphome:\n  name: sensor_office\n')
+        (work / 'profiles' / 'bedroom.yaml').write_text('packages:\n  env: !include ../packages/environment-common.yaml\nesphome:\n  name: sensor_bedroom\n')
         return 'a' * 40
 
       docker_calls = []
       def fake_docker(image, work, command, log, **kwargs):
-        docker_calls.append((command, kwargs, (work / 'sensor-office.yaml').read_text(), (work / 'profiles' / 'secrets.yaml').exists()))
+        docker_calls.append((command, kwargs, (work / 'sensor-office.yaml').read_text()))
 
       config = {'state': str(root), 'test_image': 'local/firmware-tests:maintained'}
       profile = {'id': 'bedroom', 'framework': 'esphome', 'dependency': 'esphome', 'source': '/src', 'configuration': 'profiles/bedroom.yaml'}
@@ -581,10 +581,10 @@ class PublicSourceTests(unittest.TestCase):
         record = m.build_profile(profile, dependency, config, stage)
       self.assertEqual(record['state'], 'HOST_TESTED_AWAITING_RELEASE_REVIEW')
       compile_call = docker_calls[-1]
-      self.assertEqual(compile_call[0], ['esphome', 'compile', 'profiles/bedroom.yaml'])
-      self.assertEqual(compile_call[1]['cache_mount'], '/config/profiles/.esphome')
+      self.assertEqual(compile_call[0], ['esphome', 'compile', 'sensor-office.yaml'])
       self.assertIn('!include packages/environment-common.yaml', compile_call[2])
-      self.assertTrue(compile_call[3])
+      self.assertNotIn('../packages/', compile_call[2])
+      self.assertIn('sensor_bedroom', compile_call[2])
 
 
 if __name__ == '__main__':
