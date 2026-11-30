@@ -236,6 +236,7 @@ def docker(
   online: bool = False,
   cwd: str = '/work',
   cache: Path | None = None,
+  cache_mount: str | None = None,
   timeout: int = 1800,
 ) -> None:
   name = 'firmware-test-' + uuid.uuid4().hex[:12]
@@ -280,7 +281,7 @@ def docker(
   if cache:
     cache.mkdir(parents=True, exist_ok=True)
     os.chown(cache, 1000, 1000)
-    args += ['-v', f'{cache}:{cwd}/.esphome']
+    args += ['-v', f'{cache}:{cache_mount or f"{cwd}/.esphome"}']
   # Entrypoint override only: never inherit an upload/server command.
   args += ['--entrypoint', command[0], image, *command[1:]]
   try:
@@ -500,15 +501,17 @@ def build_profile(
     record['candidate_lock'] = data
   elif profile['framework'] == 'esphome':
     # Fake credentials. These images must never be deployed.
-    (work / 'secrets.yaml').write_text(
+    fake_secrets = (
       'wifi_ssid: "firmware-test-isolated"\n'
       'wifi_password: "test-only-not-production"\n'
       'ota_password: "' + 'abcd0123456789ef' * 4 + '"\n'
     )
+    (work / 'secrets.yaml').write_text(fake_secrets)
     os.chown(work / 'secrets.yaml', 1000, 1000)
     selected = work / profile['configuration']
-    if selected != work / 'sensor-office.yaml':
-      shutil.copyfile(selected, work / 'sensor-office.yaml')
+    if selected.parent != work:
+      (selected.parent / 'secrets.yaml').write_text(fake_secrets)
+      os.chown(selected.parent / 'secrets.yaml', 1000, 1000)
     docker(digest, work, ['sh', 'tests/run-fault-tests.sh'], log, cwd='/config')
     docker(
       config['test_image'],
@@ -523,14 +526,19 @@ def build_profile(
       / profile['id']
       / hashlib.sha256(digest.encode()).hexdigest()[:16]
     )
+    rel_parent = selected.relative_to(work).parent.as_posix()
+    cache_mount = (
+      f'/config/{rel_parent}/.esphome' if rel_parent != '.' else '/config/.esphome'
+    )
     docker(
       digest,
       work,
-      ['esphome', 'compile', 'sensor-office.yaml'],
+      ['esphome', 'compile', profile['configuration']],
       log,
       cwd='/config',
       online=True,
       cache=cache,
+      cache_mount=cache_mount,
     )
     # Reuse downloads, never a previous linked application.
     found = list(cache.glob('build/*/.pioenvs/*/firmware.bin'))

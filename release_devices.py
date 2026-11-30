@@ -541,10 +541,21 @@ class Devices:
     os.chown(work / '.private/wifi-provenance.json', 1000, 1000)
     yaml = work / 'sensor-office.yaml'
     if config_relative_text != 'sensor-office.yaml':
-      shutil.copyfile(work / config_relative_text, yaml)
+      selected_path = work / config_relative_text
+      rel_text = selected_path.read_text()
+      def _rebase_include(match: re.Match[str]) -> str:
+        raw_inc = match.group(2).strip()
+        if not raw_inc or raw_inc.startswith('/') or '://' in raw_inc:
+          return match.group(0)
+        resolved_inc = (selected_path.parent / raw_inc).resolve()
+        if not resolved_inc.is_relative_to(work.resolve()):
+          raise DeviceError('Climate profile include escapes workspace')
+        return f'{match.group(1)}{resolved_inc.relative_to(work.resolve()).as_posix()}'
+      rel_text = re.sub(r'(!include\s+)([^\s#]+)', _rebase_include, rel_text)
+      yaml.write_text(rel_text)
       os.chown(yaml, 1000, 1000)
     text = yaml.read_text()
-    if 'text_sensor:' in text or 'sensor:\n' not in text:
+    if 'text_sensor:' in text:
       raise DeviceError('Office release marker cannot be applied safely')
     block = (
       'text_sensor:\n'
@@ -554,7 +565,12 @@ class Devices:
       f'    lambda: return std::string("{marker}");\n'
       '    update_interval: 5s\n\n'
     )
-    yaml.write_text(text.replace('sensor:\n', block + 'sensor:\n', 1))
+    if 'sensor:\n' in text:
+      yaml.write_text(text.replace('sensor:\n', block + 'sensor:\n', 1))
+    elif 'packages:\n' in text:
+      yaml.write_text(text.rstrip('\n') + '\n\n' + block)
+    else:
+      raise DeviceError('Office release marker cannot be applied safely')
     os.chown(yaml, 1000, 1000)
     node, _ = CLIMATE_NODES[name]
     node = setting.get('node', node)
